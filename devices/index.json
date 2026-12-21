@@ -2,6 +2,33 @@
   "schema": 1,
   "templates": [
     {
+      "id": "android-tv",
+      "name": "Android TV / Google TV",
+      "manufacturer": "Google",
+      "model": "Android TV / Google TV / Nvidia Shield",
+      "category": "media",
+      "description": "Control Android TV and Google TV devices over LAN with the android-tv Remote v2 plugin (PIN pairing, holds, apps, text, WOL) and optional android-adb fallback commands.",
+      "transports": [
+        "plugin"
+      ],
+      "file": "devices/android-tv.json",
+      "plugin": "android-tv"
+    },
+    {
+      "id": "apple-tv",
+      "name": "Apple TV",
+      "manufacturer": "Apple",
+      "model": "Apple TV HD / 4K (tvOS 13 and later)",
+      "category": "media",
+      "description": "Apple TV HD and 4K over the network with the apple-tv Companion Link plugin (PIN pairing, remote holds, apps, power, Wake-on-LAN).",
+      "transports": [
+        "plugin",
+        "ir"
+      ],
+      "file": "devices/apple-tv.json",
+      "plugin": "apple-tv"
+    },
+    {
       "id": "denon-avr",
       "name": "Denon / Marantz AV receiver",
       "manufacturer": "Denon",
@@ -14,6 +41,34 @@
         "ir"
       ],
       "file": "devices/denon-avr.json"
+    },
+    {
+      "id": "fire-tv",
+      "name": "Amazon Fire TV",
+      "manufacturer": "Amazon",
+      "model": "Fire TV Stick / Cube / Omni (Fire OS)",
+      "category": "media",
+      "description": "Fire TV sticks, cubes and TVs over the local network with the fire-tv plugin: PIN pairing, navigation, playback, apps and text. Optional android-adb commands, and infrared for volume.",
+      "transports": [
+        "plugin",
+        "ir"
+      ],
+      "file": "devices/fire-tv.json",
+      "plugin": "fire-tv"
+    },
+    {
+      "id": "insignia-fire-tv",
+      "name": "Insignia Fire TV",
+      "manufacturer": "Insignia",
+      "model": "Fire TV Edition",
+      "category": "tv",
+      "description": "Insignia Fire TV Edition sets over the local network with the fire-tv plugin: PIN pairing, navigation, playback and app shortcuts. Learned infrared for cold-start power, volume and inputs.",
+      "transports": [
+        "plugin",
+        "ir"
+      ],
+      "file": "devices/insignia-fire-tv.json",
+      "plugin": "fire-tv"
     },
     {
       "id": "kodi",
@@ -34,12 +89,40 @@
       "manufacturer": "Onkyo",
       "model": "Network receiver (eISCP)",
       "category": "receiver",
-      "description": "Onkyo, Pioneer (2016 and later) and Integra network receivers over eISCP (TCP port 60128).",
+      "description": "Onkyo, Pioneer (2016 and later) and Integra network receivers over eISCP (TCP port 60128): the onkyo-eiscp plugin (discrete power, volume, mute, inputs and live state), raw eISCP TCP commands, or infrared.",
       "transports": [
+        "plugin",
         "tcp",
         "ir"
       ],
-      "file": "devices/onkyo-eiscp.json"
+      "file": "devices/onkyo-eiscp.json",
+      "plugin": "onkyo-eiscp"
+    },
+    {
+      "id": "ps5-jailbroken",
+      "name": "Sony PlayStation 5 (Jailbroken)",
+      "manufacturer": "Sony",
+      "model": "PlayStation 5 (BT Wake + Remote Play + AVA1)",
+      "category": "console",
+      "description": "Jailbroken PS5 combining ps5-wake (Bluetooth cold wake), ps5-remote (Remote Play controls & Liberate sequences), and ps5-ava (AVA1 app launching and lifecycle).",
+      "transports": [
+        "plugin"
+      ],
+      "file": "devices/ps5-jailbroken.json",
+      "plugin": "ps5-remote"
+    },
+    {
+      "id": "ps5",
+      "name": "Sony PlayStation 5",
+      "manufacturer": "Sony",
+      "model": "PlayStation 5 (Remote Play + BT Wake)",
+      "category": "console",
+      "description": "Control PS5 over LAN via Remote Play (buttons, holds, Rest wake/sleep, liberation macro) with optional Bluetooth cold wake via ps5-wake.",
+      "transports": [
+        "plugin"
+      ],
+      "file": "devices/ps5.json",
+      "plugin": "ps5-remote"
     },
     {
       "id": "samsung-tv",
@@ -61,11 +144,13 @@
       "manufacturer": "Sonos",
       "model": "Sonos (S1 and S2)",
       "category": "speaker",
-      "description": "Sonos speakers over their local UPnP control (HTTP, port 1400).",
+      "description": "Sonos speakers (S1 and S2) over their local UPnP control: the sonos-upnp plugin, or plain HTTP commands.",
       "transports": [
+        "plugin",
         "http"
       ],
-      "file": "devices/sonos.json"
+      "file": "devices/sonos.json",
+      "plugin": "sonos-upnp"
     },
     {
       "id": "sony-bravia-ircc",
