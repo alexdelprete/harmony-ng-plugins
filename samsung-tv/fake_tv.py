@@ -1,0 +1,230 @@
+"""A whole fake Samsung TV on 127.0.0.1 and a fake Hub, for the host tests of samsung-tv.
+
+FakeTv(work): the remote control (wss 8002), the information page (8001) and IP Control (1515, 1516
+with ipc_port), all with one state, so that a command over one of them shows in the others. Each can be
+missing. FakeHub(work): the device list (18089), and the replies and state reports of the plugin."""
+import http.server, json, os, queue, socket, sys, threading, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts'))
+from fake_ws import FakeWsServer, wait_for  # noqa: E402
+from fake_ipc import FakeIpc, RpcError  # noqa: E402
+
+HOST = '127.0.0.1'
+NO_METHOD, NOT_SUPPORTED, FAILED, REFUSED = -32601, -32001, -32002, -32003
+
+
+class FakeTv:
+    def __init__(self, work, ipc=True, ipc_port=1515):
+        self.power, self.screen, self.info = 'on', 'normal', True   # screen: normal, ambient, art; info: port 8001 answers
+        self.power_state = True                                     # False: the page has no PowerState (before 2018)
+        self.model = 'QE65Q90RATXZT'
+        self.input, self.picture, self.sound, self.speaker = 'HDMI1', 'Standard', 'Standard', 'Internal'
+        self.volume, self.mute, self.app = 9, False, 'unknown'
+        self.speakers = [{'deviceName': 'HW-Q90R', 'deviceId': 'ID-1'}]
+        self.levels = {'backlight': 25, 'contrast': 45, 'brightness': 0, 'sharpness': 10, 'color': 25, 'tint': 0}
+        self.no = {}            # method: the error code it always gives
+        self.inputs = ['TV', 'HDMI1', 'HDMI2', 'HDMI3', 'HDMI4']
+        self.states_speaker = True    # False: getTVStates leaves "speakerSelect" out
+        self.page_cut = False         # the page comes in two parts, cut in the model's name
+        self.power_off_reply = True   # False: powerOff works, but no answer comes
+        self.keys, self.gets = [], 0
+        self.lock = threading.Lock()
+        self.remote = FakeWsServer(8002, work, tls=True, on_open=self._open, on_text=self._text)
+        self.page = None
+        self.page_on()
+        self.ipc = FakeIpc(ipc_port, work, on_call=self.call) if ipc else None
+
+    # --- the remote control
+    def _open(self, c):
+        c.send({'event': 'ms.channel.connect', 'data': {'clients': [], **({} if 'token=' in c.path else {'token': 'REMOTE'})}})
+
+    def _text(self, c, text):
+        m = json.loads(text)
+        with self.lock:
+            self.keys.append((time.time(), m['params'].get('Cmd'), m['params'].get('DataOfCmd'), m))
+        k = m['params'].get('DataOfCmd')
+        if k == 'KEY_POWER' and m['params']['Cmd'] in ('Click', 'Press'):
+            self.power = 'standby' if self.power == 'on' else 'on'
+
+    def pressed(self, since=0):
+        return [(cmd, key) for t, cmd, key, _ in list(self.keys) if t > since]
+
+    # --- the information page
+    def page_on(self):
+        tv = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                tv.gets += 1
+                body = json.dumps(tv.page_body()).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                cut = body.index(tv.model.encode()) + 4 if tv.page_cut else len(body)
+                self.wfile.write(body[:cut])
+                if tv.page_cut:
+                    time.sleep(0.1)
+                    self.wfile.write(body[cut:])
+
+            def log_message(self, *a):
+                pass
+        self.page = http.server.ThreadingHTTPServer((HOST, 8001), H)
+        threading.Thread(target=self.page.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
+
+    def page_body(self):
+        d = {'FrameTVSupport': 'false', 'PowerState': self.power, 'model': '19_FAKE', 'modelName': self.model, 'type': 'Samsung SmartTV'}
+        if not self.power_state:
+            del d['PowerState']
+        return {'device': d}
+
+    def off_network(self):
+        """As a TV asleep: no port answers"""
+        self.page.shutdown()
+        self.page.server_close()
+        self.page = None
+        if self.ipc:
+            self.ipc.stop()
+        for c in self.remote.open_conns():
+            c.close()
+
+    def on_network(self, power='on'):
+        self.power = power
+        self.page_on()
+        if self.ipc:
+            self.ipc.start()
+
+    # --- IP Control
+    def call(self, method, p):
+        if method in self.no:
+            raise RpcError(self.no[method])
+        one = {'pictureModeControl': 'pictureMode', 'soundModeControl': 'soundMode', 'inputSourceControl': 'inputSource',
+               'speakerSelectControl': 'speakerSelect', 'directVolumeControl': 'volume', 'muteControl': 'mute'}
+        levels = {n + 'Control': n for n in self.levels}
+        gone = self.screen != 'normal' and (method in levels or method in one)
+        if gone:
+            raise RpcError(NO_METHOD)
+        if method == 'powerControl':
+            if p.get('power') == 'powerOff':
+                self.power = 'standby'
+                if not self.power_off_reply:
+                    raise OSError
+            elif p.get('power') == 'powerOn':
+                self.power = 'on'
+            return {'power': 'powerOn' if self.power == 'on' else 'powerOff'}
+        if method == 'getTVStates':
+            s = {'volume': str(self.volume), 'mute': 'muteOn' if self.mute else 'muteOff', 'inputSource': self.input,
+                 'pictureMode': self.picture, 'soundMode': self.sound}
+            return dict(s, speakerSelect=self.speaker.lower()) if self.states_speaker else s
+        if method == 'getVideoStates':
+            return {k: str(v) for k, v in self.levels.items() if k != 'backlight'}
+        if method in levels:
+            n = levels[method]
+            if n in p:
+                if not isinstance(p[n], int):
+                    raise RpcError(-32602)
+                self.levels[n] = p[n]
+            return {n: str(self.levels[n])}
+        if method == 'inputSourceControl' and p:
+            if p['inputSource'] not in self.inputs:
+                raise RpcError(REFUSED)
+            self.input = p['inputSource']
+        elif method == 'pictureModeControl' and p:
+            if p['pictureMode'] not in ('Standard', 'Movie', 'Dynamic', 'Natural', 'Entertainment'):
+                raise RpcError(FAILED)
+            self.picture = p['pictureMode']
+        elif method == 'soundModeControl' and p:
+            if p['soundMode'] not in ('Standard', 'Amplify'):
+                raise RpcError(REFUSED)
+            self.sound = p['soundMode']
+        elif method == 'speakerSelectControl' and p:
+            if p['speakerSelect'] != 'Internal':
+                raise RpcError(REFUSED)
+            self.speaker = 'Internal'
+        elif method == 'externalSpeakerControl':
+            if p:
+                if p not in self.speakers:
+                    raise RpcError(FAILED)
+                self.speaker = 'External'
+            return self.speakers or {}
+        elif method == 'directVolumeControl' and p or method == 'muteControl' and p:
+            if self.speaker != 'Internal' and method == 'directVolumeControl':
+                raise RpcError(REFUSED)
+            if 'volume' in p:
+                self.volume = int(p['volume'])
+            elif self.speaker == 'Internal' or p['mute'] == 'muteOn':
+                self.mute = p['mute'] == 'muteOn'
+        elif method == 'volumeUpDnControl':
+            if 'control' not in p:
+                raise RpcError(NO_METHOD)
+            self.volume += 1 if p['control'] == 'volumeUp' else -1
+            return p
+        elif method == 'directAccessControl':
+            if p:
+                self.app = p['applicationName']
+            return {'applicationName': self.app}
+        elif method == 'remoteKeyControl':
+            return p
+        if method not in one:
+            raise RpcError(NO_METHOD)
+        v = {'pictureMode': self.picture, 'soundMode': self.sound, 'inputSource': self.input, 'speakerSelect': self.speaker,
+             'volume': str(self.volume), 'mute': 'muteOn' if self.mute else 'muteOff'}[one[method]]
+        return {one[method]: v}
+
+
+class FakeHub:
+    def __init__(self, work, devices=()):
+        self.devices, self.replies, self.reports, self.asked = list(devices), queue.Queue(), [], 0
+        self.path = os.path.join(work, 'hub.sock')
+        os.makedirs(work, exist_ok=True)
+        if os.path.exists(self.path):
+            os.unlink(self.path)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.sock.bind(self.path)
+        threading.Thread(target=self._read, daemon=True).start()
+        hub = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hub.asked += 1
+                body = json.dumps({'devices': hub.devices}).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        threading.Thread(target=http.server.ThreadingHTTPServer((HOST, 18089), H).serve_forever, daemon=True).start()
+
+    def _read(self):
+        while True:
+            m = json.loads(self.sock.recv(8192))
+            if 'reporter' in m:
+                self.reports.append((time.time(), {s['device']: s for s in m['states']}))
+            else:
+                self.replies.put((time.time(), m))
+
+
+class Remote:
+    """Sends commands as the Hub does, and waits for the reply"""
+
+    def __init__(self, plugin, hub, **config):
+        self.p, self.hub, self.n = plugin, hub, 0
+        self.cfg = dict({'host': HOST, 'port': 8002, 'mac': ''}, **config)
+        self.took = 0
+
+    def __call__(self, command, action='tap', timeout=6, **fields):
+        """The reply: True, the reason of a refusal, or None when none came"""
+        self.n += 1
+        t = time.time()
+        self.p.send(command, action, id=str(self.n), device_id='1', config=self.cfg, **fields)
+        while True:
+            try:
+                at, r = self.hub.replies.get(timeout=max(0.01, t + timeout - time.time()))
+            except queue.Empty:
+                return None
+            if r['id'] == str(self.n):
+                self.took = at - t
+                return True if r['ok'] else r.get('reason')
+
+
+__all__ = ['FakeTv', 'FakeHub', 'Remote', 'RpcError', 'wait_for', 'HOST', 'NO_METHOD', 'NOT_SUPPORTED', 'FAILED', 'REFUSED']

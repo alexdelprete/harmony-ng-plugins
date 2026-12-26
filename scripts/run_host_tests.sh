@@ -124,6 +124,8 @@ build_tv samsung-tv samsung_tv.c test_fake_samsung.py -DIDLE_PING_MS=1500 -DHUB_
     -DPOLL_SILENT_MS=800 -DPOLL_FAST_MS=150 -DFAST_FOR_MS=2500 -DPOLL_WAIT_MS=500 -DLOOKUP_AGAIN_MS=1500 -DHEARTBEAT_MS=2500 \
     -DHOLD_REPORT_MS=1800 -include "$ROOT/samsung-tv/test_net.h"
 build_tv samsung-tv samsung_tv.c test_ip_control.py -DHUB_API_PORT=18089
+build_tv samsung-tv samsung_tv.c test_commands.py -DHUB_API_PORT=18089 -DIPC_REST_MS=2000
+build_tv samsung-tv samsung_tv.c test_wake.py -DHUB_API_PORT=18089 -DWAKE_FOR_MS=12000
 build_tv lg-webos lg_webos.c test_fake_lg.py -DIDLE_PING_MS=1500
 echo "[*] sonos-upnp self-check"
 gcc -Wall -Werror -Wno-unused-function -I"$ROOT/common" "$ROOT/sonos-upnp/test_sonos_upnp.c" -o "$WORK/sonos_upnp_selfcheck"

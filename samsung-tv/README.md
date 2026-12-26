@@ -1,7 +1,8 @@
 # Samsung Smart TV (Tizen) Plugin
 
 Controls Samsung Smart TVs with Tizen (2016 and later models) over the TV's remote control
-WebSocket. Every remote key, held keys, apps, text, power state, Wake-on-LAN.
+WebSocket: every remote key, held keys, apps, text, power state, Wake-on-LAN. With IP Control, which
+many of these TVs also have, inputs, picture mode, sound mode and speaker are selected directly.
 
 ## Setup
 
@@ -37,15 +38,18 @@ Pressing it later checks both and asks only for what is missing. **Choose Allow:
 the TV may block the Hub.** The plugin never asks on its own, only after you pressed the button. The TV
 has to show a normal picture, not Ambient Mode or Art Mode.
 
-This version only sets IP Control up. The commands do not use it yet.
+After the second question the plugin reads what the TV can do. It decides nothing by model name or
+year: each command uses the first way that this TV has, and one that the TV does not have at all is
+refused with the reason. Pressing **Pair with TV** reads it again.
+
+- When IP Control does not answer, it rests for 10 s, and commands take the other way at once.
+- When the TV rejects the Hub's token, IP Control is not used until you press **Pair with TV**.
+- In Ambient Mode and Art Mode a TV refuses many of these commands. They work again after it.
 
 | Setting | Meaning |
 |---|---|
 | Use IP Control | On by default. Off: the plugin does not look for it |
 | IP Control port | Empty: 1516, then 1515 |
-
-Tested on a QE65Q90R (2019, port 1515): the pairing, also on a TV that was paired for the remote control before. The rest is tested against a simulated TV
-only.
 
 ## Commands
 
@@ -58,23 +62,61 @@ only.
 | `KEY_<name>` | any Samsung key, as written (`KEY_AMBIENT`, `KEY_PMODE`, ...) |
 | `app:<name or id>` | launch an app: `youtube`, `netflix`, `prime`, `disney`, `spotify`, `plex`, `appletv`, `max`, `twitch`, `browser`, or a Samsung app id (`app:3201907018807`) |
 | `text:<text>` | type into the text field on screen |
-| `PowerOn` | `PowerState` from `http://<tv>:8001/api/v2/`: standby: power key; off the network: Wake-on-LAN |
-| `PowerOff` | power key while the TV is on (it toggles, so not in standby) |
+| `PowerOn` | on already: nothing. Standby: IP Control, else the power key. Off the network: Wake-on-LAN, again every 5 s for up to 45 s until the TV answers |
+| `PowerOff` | IP Control, else the power key while the TV is on (it toggles, so not in standby) |
 | `PowerToggle` | power key |
 | `Connect` / `Disconnect` | open or close the connection, no key sent |
 | `WakeOnLan` | the magic packet only |
+
+### With IP Control
+
+`HDMI 1`-`HDMI 4` and `TV` use IP Control when the TV has it, and the remote key otherwise. The others
+need it. Commands marked optional are not on a new device: add the ones you want in Device Studio.
+
+| Command | Action |
+|---|---|
+| `TV` | input TV |
+| `InputAV` `InputComponent` `InputUSB` | other inputs (optional) |
+| `PictureStandard` `PictureMovie` `PictureDynamic` `PictureNatural` `PictureFilmmaker` `PictureEco` `PictureCalDay` `PictureCalNight` | picture mode (optional) |
+| `SoundStandard` `SoundAmplify` `SoundMovie` `SoundMusic` | sound mode (optional) |
+| `SpeakerTV` `SpeakerOptical` `SpeakerExternal` | speaker (optional). `SpeakerExternal`: the device in the TV's list, with several the one used last |
+| `Backlight` 0-50, `Contrast` 0-50, `Brightness` -5-5, `Sharpness` 0-20, `Color` 0-50, `Tint` -15-15 | picture settings, with a value (optional) |
+| `Reboot` | restarts the TV (optional) |
+
+Names of modes differ between models. For one that is missing here, add a command of your own:
+
+| Command | Action |
+|---|---|
+| `input:<value>` `picture:<value>` `sound:<value>` | any value, as the TV writes it: `picture:Entertainment` |
+| `speaker:<name>` | an external speaker by the name the TV shows |
+| `ip:<method> <name>=<value>` | any other IP Control method: `ip:energySavingSolutionControl energySavingSolution=Off` |
+
+When the remote connection does not work, the keys that IP Control has too go out over it.
+
+### Answers to the Hub
+
+The plugin answers each command, so a step of an activity can use `"complete": "acked"` and
+`"stopOnError"`. For IP Control the answer says that the TV accepted or refused the command, with the
+reason. For a remote key it only says that the key was sent, because the TV never confirms one.
+`PowerOn` over Wake-on-LAN is answered when the first packet is out.
+
+### Held buttons
 
 A held remote button holds the key on the TV (`Press`, then `Release`): the TV repeats it
 itself, and the plugin releases it when no repeat or release came for 600 ms.
 
 ## HDMI inputs
 
-`HDMI 1`-`HDMI 4` go to the TV over the network, and some models take them. Others ignore them
-(seen on a 2019 QE65Q90R, where `HDMI` still steps to the next input). For such a TV, use the
+With IP Control `HDMI 1`-`HDMI 4` select the input directly. Without it they are remote keys, and some
+models ignore those (seen on a 2019 QE65Q90R, where `HDMI` still steps to the next input). For a TV that
+ignores them and has no IP Control, use the
 **Samsung Smart TV (Tizen)** device template (Harmony-NG 3.1.1 and later): it makes a combined
 device that sends the HDMI inputs as infrared from the Hub and everything else through this
 plugin. Up to 1.1.0 this plugin sent them as infrared itself (the HDMI via IR setting); a device
 that relied on it should be created again from the template.
+
+A device made from that template keeps its infrared commands. To send the inputs over the network once
+IP Control is paired, change the key code of the four commands to `PLUGIN:samsung-tv:HDMI 1` and so on.
 
 ## Wake-on-LAN
 
@@ -111,12 +153,21 @@ the pairing, does not open the remote control connection and does not wake the T
 - Input, volume and app are not reported: the TV does not give them reliably here.
 - Remote keys never wait for these requests. A command over IP Control waits for the one that runs, usually 50 ms.
 
+## What is tested
+
+| | |
+|---|---|
+| On a real TV (QE65Q90R, 2019) | remote keys, power on and off, power state, Wake-on-LAN; pairing IP Control from a Hub (port 1515, about 50 ms for each request), also on a TV that was paired before; with it `HDMI 1`-`HDMI 4` and `TV`, the picture modes standard and movie, the sound modes standard and amplify |
+| Against a simulated TV only | the other commands over IP Control |
+| Needs a tester | IP Control on 2020 and later models (port 1516), 2016 to 2018 models, The Frame. The names of `PictureFilmmaker`, `PictureEco`, `SoundMovie`, `SoundMusic` and `SpeakerOptical` and the ranges of the picture settings are reported by others |
+
 ## Notes
 
 - TLS: the TV's self-signed certificate is accepted on the first connection and its key is
   pinned (`tv-<ip>.pin`, and `ipc-<ip>-<port>.pin` for IP Control); a different key later is refused.
   **Pair with TV** trusts a new one. The TV then asks again, because a new key does not get the old tokens.
-- The tokens are in `token-<ip>` and `ipc-token-<ip>`, readable by the plugins only.
+- The tokens are in `token-<ip>` and `ipc-token-<ip>`, readable by the plugins only. What the TV can do
+  is in `caps-<ip>`.
 - Needs Hub firmware with the shared BearSSL (`libbearssl.so.0`): the Hub refuses the install
   on older firmware.
 - Protocol as implemented by [samsungtvws](https://github.com/xchwarze/samsung-tv-ws-api) (MIT).

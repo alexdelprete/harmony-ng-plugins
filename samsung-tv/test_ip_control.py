@@ -117,7 +117,7 @@ try:
     ipc.allow = 'yes'
     before = os.stat(data('ipc-token-' + HOST)).st_mtime_ns
     t = press()
-    check('press 3: all works, nothing asked, nothing written', said(p.status(), True, 'All connections work') and asked(t) == 0
+    check('press 3: all works, nothing asked, nothing written', said(p.status(), True, 'Paired: remote control and IP Control', 'Ready') and asked(t) == 0
           and os.stat(data('ipc-token-' + HOST)).st_mtime_ns == before)
 
     # an update from 1.3.0: the remote control is paired, so the first press asks for IP Control
@@ -150,22 +150,19 @@ try:
     ipc.allowed.clear()
     ipc.allow, ipc.tokens = 'yes', set()
 
-    class Closes:
-        """The connection is closed during the question"""
-        def __enter__(self): self.old, ipc.on_token = ipc._answer, None
-        def __exit__(self, *a): ipc._answer = self.old
-    with Closes() as c:
-        old = ipc._answer
-        ipc._answer = lambda s, q, token, params: False if q['method'] == 'createAccessToken' else old(s, q, token, params)
-        t = press()
-        check('the TV closes the connection instead: an error', said(p.status(), False, 'IP Control is not'))
-        time.sleep(1)
-        check('and one question only', asked(t) == 1)
+    old = ipc._answer
+    ipc._answer = lambda s, q, token, params: False if q['method'] == 'createAccessToken' else old(s, q, token, params)
+    t = press()
+    check('the TV closes the connection instead: an error', said(p.status(), False, 'IP Control is not'))
+    time.sleep(1)
+    check('and one question only', asked(t) == 1)
+    ipc._answer = old
 
     # a TV that keeps the connection open: another request on it
     ipc.keep = True
-    t = press()
+    n, t = ipc.conns, press()
     check('a TV that keeps connections open: paired', said(p.status(), True, 'Paired'))
+    check('over one connection, and one more after the rejected token (%d for %d requests)' % (ipc.conns - n, len(ipc.methods(t))), ipc.conns - n <= 2 and len(ipc.methods(t)) > 8)
     ipc.keep = False
 
     # another certificate: refused on its own, trusted when the user pairs
@@ -205,7 +202,7 @@ try:
     new.hang = True
     del new._answer
     t = press()
-    check('1516 does not answer: 1515 after 2 s', said(p.status(), True, 'All connections work') and time.time() - t < 4)
+    check('1516 does not answer: 1515 after 2 s', said(p.status(), True, 'Paired: remote control and IP Control', 'Ready') and time.time() - t < 4)
     new.stop()
 
     # the device's settings
@@ -217,9 +214,9 @@ try:
     t = press()
     check('a port on the device: only that one', said(p.status(), True, 'turn on IP Remote') and ipc.methods(t) == [])
     devices[:] = [dev(ip_control=True, ip_control_port='')]
-    check('an empty port: both', press() and said(p.status(), True, 'All connections work'))
+    check('an empty port: both', press() and said(p.status(), True, 'Paired: remote control and IP Control', 'Ready'))
     devices[:] = [dev()]
-    check('a device saved by 1.3.0, without the settings: IP Control on', press() and said(p.status(), True, 'All connections work'))
+    check('a device saved by 1.3.0, without the settings: IP Control on', press() and said(p.status(), True, 'Paired: remote control and IP Control', 'Ready'))
 
     # no IP Control
     ipc.stop()
