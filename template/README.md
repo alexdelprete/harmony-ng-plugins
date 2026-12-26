@@ -23,6 +23,7 @@ CI builds and tests it with the other plugins, so it stays correct.
    | `events.h` | events of the Hub: tells them from commands (`plg_event`), whether a list such as `linkedTo` or `files` has a value (`plg_json_has`), whether this Hub sends one (`plg_event_on`) |
    | `wol.h` | Wake-on-LAN (`wol_wake`), the device's MAC from the ARP table (`wol_learn` while it is on) |
    | `tls.h` | TLS client with the device's key pinned on first use (needs `"requires_libs": ["libbearssl.so.0"]`) |
+   | `samsung_ipc.h` | Samsung IP Control (JSON-RPC over TLS) of TVs and soundbars, without waiting: a request runs inside the `poll()` loop |
    | `ws.h` | WebSocket client over TCP or TLS, ping check of an idle link (`ws_alive`) |
    | `hub_devices.h` | the Hub's device list with each device's settings (`inv_start`, `inv_step`), state reports (`hub_state_add`, `hub_state_send`) |
 

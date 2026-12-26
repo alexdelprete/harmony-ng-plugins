@@ -10,7 +10,8 @@ WebSocket. Every remote key, held keys, apps, text, power state, Wake-on-LAN.
 2. Press **Pair with TV**, then choose **Allow** on the TV. The TV gives the Hub a token, kept in
    `/data/harmony/plugin-data/samsung-tv/token-<ip>`. Without pairing the TV asks on the first
    command instead.
-3. Port: `8002` (TLS, 2018 and later models: the default), or `8001` for 2016 and 2017 models.
+3. A TV with **IP Control** asks a second question: see below.
+4. Port: `8002` (TLS, 2018 and later models: the default), or `8001` for 2016 and 2017 models.
 
 The TV lists the Hub under the Hub's name (**Hub Name** in the Hub's settings; `Harmony-NG Hub`
 on firmware that does not send it). After a rename the TV asks once more to allow it, as a new
@@ -18,6 +19,33 @@ device. Keep **Access Notification** at "First Time Only": the TV then asks once
 
 A TV that was allowed once is listed in its **Device Connection Manager** (Settings > General >
 External Device Manager); remove the Hub there to pair again.
+
+## IP Control
+
+IP Control is a second connection that many Samsung TVs offer (HTTPS, port 1516, or 1515 up to about
+2019). It is optional, and has to be turned on in the TV: **IP Remote** in Settings > Connection >
+Network > Expert Settings (up to 2021: Settings > General > Network > Expert Settings).
+
+The TV asks for it separately, so there are two questions, and one press of **Pair with TV** handles
+one of them:
+
+1. The first press pairs the remote control and looks for IP Control.
+2. If the TV has it, press **Pair with TV** again and choose **Allow** again. A TV that was paired
+   by an older version of this plugin asks this at the first press.
+
+Pressing it later checks both and asks only for what is missing. **Choose Allow: if you refuse twice,
+the TV may block the Hub.** The plugin never asks on its own, only after you pressed the button. The TV
+has to show a normal picture, not Ambient Mode or Art Mode.
+
+This version only sets IP Control up. The commands do not use it yet.
+
+| Setting | Meaning |
+|---|---|
+| Use IP Control | On by default. Off: the plugin does not look for it |
+| IP Control port | Empty: 1516, then 1515 |
+
+Tested on a QE65Q90R (2019, port 1515): the pairing, also on a TV that was paired for the remote control before. The rest is tested against a simulated TV
+only.
 
 ## Commands
 
@@ -81,12 +109,14 @@ the pairing, does not open the remote control connection and does not wake the T
 - A TV before 2018 is known to be off (it is silent), but not to be on.
 - A TV that lost its network looks like one that is off.
 - Input, volume and app are not reported: the TV does not give them reliably here.
-- Keys never wait for these requests.
+- Remote keys never wait for these requests. A command over IP Control waits for the one that runs, usually 50 ms.
 
 ## Notes
 
 - TLS: the TV's self-signed certificate is accepted on the first connection and its key is
-  pinned (`tv-<ip>.pin`); a different key later is refused (delete the file to trust a new one).
+  pinned (`tv-<ip>.pin`, and `ipc-<ip>-<port>.pin` for IP Control); a different key later is refused.
+  **Pair with TV** trusts a new one. The TV then asks again, because a new key does not get the old tokens.
+- The tokens are in `token-<ip>` and `ipc-token-<ip>`, readable by the plugins only.
 - Needs Hub firmware with the shared BearSSL (`libbearssl.so.0`): the Hub refuses the install
   on older firmware.
 - Protocol as implemented by [samsungtvws](https://github.com/xchwarze/samsung-tv-ws-api) (MIT).

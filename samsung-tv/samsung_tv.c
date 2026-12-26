@@ -2,12 +2,15 @@
  * wss://<tv>:8002 with a token the TV gives once the user allows the Hub on the TV screen
  * (2018 and later), or ws://<tv>:8001 without one (2016, 2017). Keys (tap and hold), app
  * launch, text, power state over http://<tv>:8001/api/v2/ (also reported to the Hub),
- * Wake-on-LAN when the TV is off the network. One poll() loop, no threads. Protocol as in
- * samsungtvws (MIT). */
+ * Wake-on-LAN when the TV is off the network. TVs that have IP Control are paired for it too
+ * (samsung_ipc.h). One poll() loop, no threads. Remote control protocol as in samsungtvws (MIT). */
+#define PRIVATE_LOG
 #include <net/if.h>
 #include <sys/ioctl.h>
 #include "hub_devices.h"
+#include "lookup.h"
 #include "tls.h"
+#include "samsung_ipc.h"
 #include "ws.h"
 #include "wol.h"
 
@@ -29,9 +32,52 @@ static struct {
     int port;
     int ready;           /* the TV sent ms.channel.connect: it takes commands */
 } s_tv;
-static struct { char host[64]; uint64_t until_ms; } s_pair; /* a pairing waiting for Allow */
+static ipc_t s_ipc; /* IP Control: one request at a time, for all TVs */
+
+/* A pairing. The TV asks its user twice, for the remote control and for IP Control, and one press
+ * of the button handles one question: the Hub waits 60 s at most. */
+enum { PAIR_REMOTE, PAIR_LIST, PAIR_LOOK, PAIR_ASK };
+static struct {
+    char host[64];       /* empty: none */
+    struct in_addr ip;
+    uint64_t until_ms;
+    int stage;           /* waiting for: Allow for the remote, the device's settings, IP Control, its Allow */
+    int asked;           /* the TV asked its user already */
+    int ports[2], port;  /* where IP Control may be, and which of them is tried */
+} s_pair;
 static struct { char key[48]; uint64_t last_ms; } s_held;   /* key down on the TV (Press sent) */
 static const char *s_data;
+
+/* The addresses of the TVs. What needs one that is not known yet waits in s_wait. */
+#define N_NAMES 10
+static lookup_t s_name[N_NAMES];
+
+static lookup_t *name_of(const char *host) {
+    lookup_t *l = NULL;
+    for (int i = 0; i < N_NAMES; i++) {
+        if (s_name[i].host[0] && plg_streq(s_name[i].host, host)) return &s_name[i];
+        if (!l || (l->host[0] && (!s_name[i].host[0] || s_name[i].ended < l->ended))) l = &s_name[i];
+    }
+    lookup_stop(l);
+    memset(l, 0, sizeof(*l));
+    snprintf(l->host, sizeof(l->host), "%s", host);
+    return l;
+}
+
+/* The address of host as text, "" when it is not known now */
+static const char *addr_of(const char *host, char ip[16]) {
+    lookup_t *l = name_of(host);
+    ip[0] = '\0';
+    lookup_ip(l);
+    if (l->ip.s_addr) inet_ntop(AF_INET, &l->ip, ip, 16);
+    return ip;
+}
+
+/* For the log: no address in it */
+static const char *tv_name(const char *host) {
+    (void)host;
+    return "the TV";
+}
 
 static void path_for(const char *kind, const char *host, char *out, size_t sz) {
     snprintf(out, sz, "%s/%s-%s", s_data, kind, host);
@@ -44,9 +90,15 @@ static void tv_close(void) {
 }
 
 static void pair_end(int ok, const char *msg) {
+    if (s_pair.stage >= PAIR_LOOK) ipc_stop(&s_ipc);
     plg_status(ID, ok, "start_pair", ok ? "done" : "error", msg, "");
     printf("[%c] " ID ": %s\n", ok ? '+' : '-', msg);
     s_pair.host[0] = '\0';
+}
+
+/* The pairing of host waits for the TV to allow the remote control */
+static int pairing_remote(const char *host) {
+    return s_pair.host[0] && s_pair.stage == PAIR_REMOTE && strcmp(s_pair.host, host) == 0;
 }
 
 /* The name as the TV wants it in the query: base64, URL-encoded (as samsungtvws sends it) */
@@ -109,19 +161,23 @@ static void on_msg(const char *msg) {
     plg_json_str(msg, "event", event, sizeof(event));
     if (strcmp(event, "ms.channel.connect") == 0) {
         s_tv.ready = 1;
-        char token[64], path[200];
+        char token[64], path[200], old[80] = "", ip[16];
         issued_token(msg, token, sizeof(token));
         if (token[0]) {
             path_for("token", s_tv.host, path, sizeof(path));
-            if (plg_write_file(path, token, 0600) == 0) printf("[*] " ID ": token of %s saved\n", s_tv.host);
+            plg_read_file(path, old, sizeof(old));
+            if (plg_write_file(path, token, 0600) == 0) printf("[*] " ID ": token of %s saved\n", tv_name(s_tv.host));
         }
-        printf("[+] " ID ": connected to %s:%d\n", s_tv.host, s_tv.port);
-        wol_learn(s_data, s_tv.host);
-        if (s_pair.host[0] && strcmp(s_pair.host, s_tv.host) == 0) pair_end(1, "Paired: the TV allowed the Hub");
+        printf("[+] " ID ": connected to %s, port %d\n", tv_name(s_tv.host), s_tv.port);
+        wol_learn_at(s_data, s_tv.host, addr_of(s_tv.host, ip));
+        if (pairing_remote(s_tv.host)) {
+            if (token[0] && strcmp(token, old) != 0) s_pair.asked = 1; /* a TV that knows the Hub gives no new token */
+            s_pair.stage = PAIR_LIST;
+        }
     } else if (strcmp(event, "ms.channel.unauthorized") == 0 || strcmp(event, "ms.channel.timeOut") == 0) {
         printf("[-] " ID ": %s refused the Hub (%s): allow it on the TV, or in its Device Connection Manager\n",
-               s_tv.host, event);
-        if (s_pair.host[0]) pair_end(0, "The TV refused the Hub (Deny on the TV, or no answer)");
+               tv_name(s_tv.host), event);
+        if (pairing_remote(s_tv.host)) pair_end(0, "The TV refused the Hub (Deny on the TV, or no answer)");
         tv_close();
     }
 }
@@ -156,7 +212,8 @@ static int tv_connect(const char *host, int port) {
         if (!s_tv.ready && s_ws.fd >= 0) return -1; /* the Allow prompt is still up */
     }
     tv_close();
-    char token[80] = "", path[512], pin[200];
+    char token[80] = "", path[512], pin[200], ip[16];
+    if (!addr_of(host, ip)[0]) return -1;
     path_for("token", host, pin, sizeof(pin));
     plg_read_file(pin, token, sizeof(token));
     int secure = port != 8001;
@@ -168,13 +225,26 @@ static int tv_connect(const char *host, int port) {
     strncat(pin, ".pin", sizeof(pin) - strlen(pin) - 1);
     snprintf(s_tv.host, sizeof(s_tv.host), "%s", host);
     s_tv.port = port;
-    if (ws_connect(&s_ws, host, port, path, secure ? &s_tls : NULL, pin, CONNECT_MS) != 0) {
+    s_tls.x.got[0] = '\0';
+    int r = ws_connect(&s_ws, ip, port, path, secure ? &s_tls : NULL, pin, CONNECT_MS);
+    if (r != 0 && secure && pairing_remote(host) && s_tls.x.got[0] && s_tls.x.expect[0] && strcmp(s_tls.x.got, s_tls.x.expect) != 0) {
+        /* the user pairs: a TV with a new key is taken, but it does not get the token of the old one */
+        unlink(pin);
+        path_for("token", host, pin, sizeof(pin));
+        unlink(pin);
+        path_for("tv", host, pin, sizeof(pin));
+        strncat(pin, ".pin", sizeof(pin) - strlen(pin) - 1);
+        path[strcspn(path, "&")] = '\0';
+        r = ws_connect(&s_ws, ip, port, path, &s_tls, pin, CONNECT_MS);
+    }
+    if (r != 0) {
+        lookup_doubt(name_of(host));
         s_tv.host[0] = '\0';
         return -1;
     }
     pump(READY_WAIT_MS);
     if (s_tv.ready) return 0;
-    if (s_ws.fd >= 0) printf("[*] " ID ": %s shows its Allow prompt: accept the Hub on the TV\n", host);
+    if (s_ws.fd >= 0) printf("[*] " ID ": %s shows its Allow prompt: accept the Hub on the TV\n", tv_name(host));
     return -1;
 }
 
@@ -254,7 +324,7 @@ static void power_state(const char *host, char *out, size_t sz) {
 }
 
 static void do_power(const char *host, int port, const char *cmd, const char *mac) {
-    char st[16];
+    char st[16], ip[16];
     if (plg_streq(cmd, "PowerOn")) {
         power_state(host, st, sizeof(st));
         if (strcmp(st, "on") == 0) return;
@@ -267,9 +337,9 @@ static void do_power(const char *host, int port, const char *cmd, const char *ma
          * IDLE_PING_MS after the TV's last ping. So it is closed, and the wake packet goes out at
          * once: a TV that is on ignores it. */
         tv_close();
-        if (wol_wake(s_data, host, mac, "", 0) != 0 && tv_connect(host, port) != 0) {
+        if (wol_wake_at(s_data, host, addr_of(host, ip), mac) != 0 && tv_connect(host, port) != 0) {
             printf("[-] " ID ": %s is off and its MAC is not known: set the MAC Address, or turn the TV on once "
-                   "while the plugin runs\n", host);
+                   "while the plugin runs\n", tv_name(host));
         }
     } else { /* PowerOff: the power key only while the TV is on (it toggles) */
         power_state(host, st, sizeof(st));
@@ -349,6 +419,11 @@ typedef struct {
 
 typedef struct { char id[64], host[64]; } hdev_t;
 
+/* The IP Control settings of every samsung-tv device: a pairing datagram does not carry them */
+typedef struct { char host[64]; int ip_control, port; } set_t;
+
+static set_t s_set[16], s_set_new[16];
+static int s_nset, s_nset_new;
 static watch_t s_watch[MAX_DEVS]; /* one per host: two devices may be the same TV */
 static hdev_t s_dev[MAX_DEVS], s_new[MAX_DEVS]; /* s_new: the list being read */
 static int s_ndev, s_nnew;
@@ -412,7 +487,7 @@ static void poll_end(watch_t *t, int how) {
         int power = how == A_ON ? PW_ON : how == A_STANDBY || (how == A_SILENT && t->seen) ? PW_OFF : PW_UNKNOWN;
         int available = power != PW_UNKNOWN || how == A_NO_STATE;
         if (power != t->power || available != t->available) {
-            printf("[*] " ID ": %s is %s\n", t->host, power == PW_ON ? "on" : power == PW_OFF ? "off" :
+            printf("[*] " ID ": %s is %s\n", tv_name(t->host), power == PW_ON ? "on" : power == PW_OFF ? "off" :
                    available ? "there, but does not say whether it is on" : "not known to be on or off");
             t->power = power;
             t->available = available;
@@ -457,8 +532,8 @@ static void dial(watch_t *t) {
     }
 }
 
-/* A host name is looked up in a child process, as plg_lookup() does, but without waiting for it */
-static int lookup_start(watch_t *t) {
+/* A host name is looked up in a child process, and nothing waits for it */
+static int address_start(watch_t *t) {
     int p[2];
     if (!plg_host_name_ok(t->host) || pipe(p) != 0) return -1;
     t->pid = fork();
@@ -478,10 +553,11 @@ static int lookup_start(watch_t *t) {
 }
 
 /* ip: "" when the lookup failed. The last address stays then: a name can go with its TV. */
-static void lookup_end(watch_t *t, const char *ip) {
+static void address_end(watch_t *t, const char *ip) {
     int ok = plg_parse_ipv4(ip, &t->ip) == 0;
     watch_close(t);
     t->lookup_at = plg_mono_ms() + (ok ? LOOKUP_AGAIN_MS : LOOKUP_AGAIN_MS / 6);
+    if (ok && name_of(t->host)->pid <= 0) lookup_end(name_of(t->host), ip); /* commands use it too */
     if (t->ip.s_addr) dial(t);
     else poll_end(t, A_NOT_ASKED);
 }
@@ -491,7 +567,7 @@ static void poll_start(watch_t *t, uint64_t now) {
     t->len = 0;
     t->buf[0] = '\0';
     if (plg_parse_ipv4(t->host, &t->ip) != 0 && now >= t->lookup_at && (!t->ip.s_addr || t->power != PW_ON)) {
-        if (lookup_start(t) != 0) lookup_end(t, "");
+        if (address_start(t) != 0) address_end(t, "");
     } else if (t->ip.s_addr) {
         dial(t);
     } else {
@@ -504,7 +580,7 @@ static void watch_event(watch_t *t) {
     if (t->stage == ST_LOOKUP) {
         char ip[16];
         if (read(t->fd, ip, sizeof(ip)) != (ssize_t)sizeof(ip)) ip[0] = '\0';
-        lookup_end(t, ip);
+        address_end(t, ip);
     } else if (t->stage == ST_CONNECT) {
         int err = 0;
         socklen_t len = sizeof(err);
@@ -531,24 +607,33 @@ static void watch_event(watch_t *t) {
  * command kept the loop past the deadline */
 static void watch_step(watch_t *t, uint64_t now) {
     if (t->stage != ST_IDLE && now >= t->deadline) {
-        if (t->stage == ST_LOOKUP) lookup_end(t, "");
+        if (t->stage == ST_LOOKUP) address_end(t, "");
         else poll_end(t, t->stage == ST_CONNECT ? A_SILENT : answer_of(t));
     }
     if (t->stage == ST_IDLE && now >= t->due) poll_start(t, now);
 }
 
 static void inv_device(const char *dev, const char *cfg) {
-    char v[64];
+    char v[64], host[64];
+    plg_json_str(dev, "plugin", v, sizeof(v));
+    if (strcmp(v, ID) != 0) return;
+    if (!cfg[0]) cfg = dev;
+    plg_json_str(cfg, "host", host, sizeof(host));
+    if (!host[0]) plg_json_str(cfg, "ip_address", host, sizeof(host));
+    if (host[0] && s_nset_new < (int)(sizeof(s_set_new) / sizeof(s_set_new[0]))) {
+        set_t *e = &s_set_new[s_nset_new++];
+        snprintf(e->host, sizeof(e->host), "%s", host);
+        e->port = (int)plg_json_num(cfg, "ip_control_port", 0, 1, 65535);
+        plg_json_str(cfg, "ip_control", v, sizeof(v));
+        e->ip_control = !v[0] || plg_json_true(cfg, "ip_control"); /* a device from before 1.4 has no such setting */
+    }
     if (s_nnew == MAX_DEVS) return;
     hdev_t *d = &s_new[s_nnew];
     memset(d, 0, sizeof(*d));
     plg_json_str(dev, "stateSource", v, sizeof(v));
     if (strcmp(v, "plugin") != 0) return;
-    plg_json_str(dev, "plugin", v, sizeof(v));
-    if (strcmp(v, ID) != 0) return;
     plg_json_str(dev, "id", d->id, sizeof(d->id));
-    plg_json_str(cfg[0] ? cfg : dev, "host", d->host, sizeof(d->host));
-    if (!d->host[0]) plg_json_str(cfg[0] ? cfg : dev, "ip_address", d->host, sizeof(d->host));
+    snprintf(d->host, sizeof(d->host), "%s", host);
     for (int i = 0; i < s_nnew; i++) if (strcmp(s_new[i].id, d->id) == 0) return; /* refused with the whole report */
     if (d->id[0] && d->host[0]) s_nnew++;
 }
@@ -616,6 +701,142 @@ static void report(int fd) {
     s_reported = plg_mono_ms();
 }
 
+static void list_read(void) {
+    if (s_inv.fd >= 0) close(s_inv.fd);
+    s_nnew = s_nset_new = 0;
+    inv_start(&s_inv);
+}
+
+/* ---- Pairing ---- */
+
+#define ALLOW_HINT "choose Allow on the TV. If you refuse twice, the TV may block the Hub"
+
+static void ipc_path(const char *host, int port, char *out, size_t sz) {
+    snprintf(out, sz, "%s/ipc-%s-%d.pin", s_data, host, port);
+}
+
+static int ipc_token(const char *host, char *out, size_t sz) {
+    char path[200];
+    path_for("ipc-token", host, path, sizeof(path));
+    out[0] = '\0';
+    return plg_read_file(path, out, sz) > 0;
+}
+
+/* Asks the port for the TV's state. Without a token, or with an old one, the TV refuses that without
+ * a question on its screen: IP Control is there. */
+static void pair_look(void) {
+    char pin[200], token[128];
+    int port = s_pair.ports[s_pair.port];
+    s_pair.stage = PAIR_LOOK;
+    ipc_path(s_pair.host, port, pin, sizeof(pin));
+    if (!ipc_token(s_pair.host, token, sizeof(token))) snprintf(token, sizeof(token), "0");
+    s_ipc.x.got[0] = '\0';
+    ipc_start(&s_ipc, s_pair.ip, port, pin, 0, "getTVStates", "", token, IPC_ANSWER_MS);
+}
+
+/* The TV's question for IP Control. Once for each press: a refused Hub can stay blocked. */
+static void pair_ask(void) {
+    char pin[200];
+    int port = s_pair.ports[s_pair.port], left = (int)(s_pair.until_ms - plg_mono_ms());
+    s_pair.stage = PAIR_ASK;
+    printf("[*] " ID ": %s asks its user to allow IP Control\n", tv_name(s_pair.host));
+    ipc_path(s_pair.host, port, pin, sizeof(pin));
+    ipc_start(&s_ipc, s_pair.ip, port, pin, 1, "createAccessToken", "", NULL, left > 1000 ? left : 1000);
+}
+
+/* A request of the pairing ended */
+static void pair_ipc(int how) {
+    char token[128], path[200];
+    if (s_pair.stage == PAIR_ASK) {
+        ipc_str(&s_ipc, "AccessToken", token, sizeof(token));
+        if (how == IPC_OK && token[0]) {
+            path_for("ipc-token", s_pair.host, path, sizeof(path));
+            if (plg_write_file(path, token, 0600) == 0) pair_end(1, "Paired: remote control and IP Control");
+            else pair_end(0, "The Hub could not save the TV's token");
+        } else if (how == IPC_GONE && !s_ipc.sent) {
+            pair_end(0, "IP Control of the TV does not answer: press Pair with TV again");
+        } else {
+            pair_end(0, "The remote control is paired, IP Control is not: the TV refused, or nobody answered its question. "
+                        "Press Pair with TV again and " ALLOW_HINT);
+        }
+        return;
+    }
+    if (how == IPC_GONE && s_ipc.x.got[0] && s_ipc.x.expect[0] && strcmp(s_ipc.x.got, s_ipc.x.expect) != 0) {
+        /* the user pairs: a TV with a new key is taken, but it does not get the token of the old one */
+        ipc_path(s_pair.host, s_pair.ports[s_pair.port], path, sizeof(path));
+        unlink(path);
+        path_for("ipc-token", s_pair.host, path, sizeof(path));
+        unlink(path);
+        pair_look();
+        return;
+    }
+    /* an answer that is no JSON-RPC comes from something else on that port */
+    if (how == IPC_GONE || (how == IPC_ERROR && !s_ipc.code)) {
+        if (s_pair.port == 0 && s_pair.ports[1]) {
+            s_pair.port = 1;
+            pair_look();
+            return;
+        }
+        pair_end(1, "Remote paired. For direct HDMI inputs, turn on IP Remote on the TV (Settings, Connection, Network, "
+                    "Expert Settings; up to 2021: Settings, General, Network, Expert Settings) and press Pair with TV again");
+    } else if (how == IPC_OK || (how == IPC_ERROR && ipc_token(s_pair.host, token, sizeof(token)))) {
+        pair_end(1, "All connections work: remote control and IP Control");
+    } else if (s_pair.asked) {
+        pair_end(1, "Remote paired. This TV also has IP Control: press Pair with TV again and " ALLOW_HINT);
+    } else {
+        pair_ask();
+    }
+}
+
+/* The remote control is paired: IP Control next, once the device's settings are read */
+static void pair_step(void) {
+    if (!s_pair.host[0]) return;
+    if (plg_mono_ms() > s_pair.until_ms) {
+        if (s_pair.stage == PAIR_REMOTE) pair_end(0, "No answer on the TV: press Allow when it asks, then pair again");
+        else if (s_pair.stage != PAIR_ASK) pair_end(1, "Remote paired. Press Pair with TV again to set up IP Control");
+        return; /* the request of PAIR_ASK ends by itself */
+    }
+    if (s_pair.stage != PAIR_LIST || s_inv.fd >= 0 || ipc_busy(&s_ipc)) return;
+    s_pair.ports[0] = 1516; /* 2020 and later */
+    s_pair.ports[1] = 1515;
+    s_pair.port = 0;
+    for (int i = 0; i < s_nset; i++) {
+        if (!plg_streq(s_set[i].host, s_pair.host)) continue;
+        if (!s_set[i].ip_control) {
+            pair_end(1, "Paired: the TV allowed the Hub");
+            return;
+        }
+        if (s_set[i].port) s_pair.ports[0] = s_set[i].port, s_pair.ports[1] = 0;
+        break;
+    }
+    pair_look();
+}
+
+static void pair_start(const char *host, int port, long timeout_s) {
+    static char body[4096];
+    char model[32], ip[16];
+    if (s_pair.host[0] && s_pair.stage >= PAIR_LOOK) ipc_stop(&s_ipc);
+    memset(&s_pair, 0, sizeof(s_pair));
+    if (plg_parse_ipv4(addr_of(host, ip), &s_pair.ip) != 0) {
+        pair_end(0, "Enter the TV's address (IPv4 or a host name the Hub can resolve)");
+        return;
+    }
+    if (plg_http(ip, 8001, "GET", "/api/v2/", "", NULL, body, sizeof(body), 1500) == 200) {
+        plg_json_str(body, "modelName", model, sizeof(model));
+        if (plg_prefix(model, "HW-")) {
+            pair_end(0, "This is a soundbar. Use the Samsung Soundbar plugin");
+            return;
+        }
+    }
+    snprintf(s_pair.host, sizeof(s_pair.host), "%s", host);
+    s_pair.until_ms = plg_mono_ms() + (uint64_t)(timeout_s > 5 ? timeout_s - 2 : 3) * 1000;
+    list_read(); /* the settings may be as new as this press */
+    tv_close(); /* a new connection: the TV shows the prompt to a client that has no token */
+    if (tv_connect(host, port) == 0 || !s_pair.host[0]) return;
+    if (s_ws.fd < 0) pair_end(0, "The TV does not answer: turn it on and check the address");
+    else s_pair.asked = 1;
+}
+
 static void handle(const char *buf) {
     plg_msg_t m;
     plg_parse(buf, &m);
@@ -624,16 +845,7 @@ static void handle(const char *buf) {
     if (port <= 0 || port > 65535) port = 8002;
 
     if (plg_streq(m.action, "start_pair")) {
-        struct in_addr a;
-        if (plg_resolve_ipv4(m.host, &a) != 0) {
-            plg_status(ID, 0, "start_pair", "error", "Enter the TV's address (IPv4 or a host name the Hub can resolve)", "");
-            return;
-        }
-        long t = plg_json_int(buf, "timeout_s", 45);
-        snprintf(s_pair.host, sizeof(s_pair.host), "%s", m.host);
-        s_pair.until_ms = plg_mono_ms() + (uint64_t)(t > 5 ? t - 2 : 3) * 1000;
-        tv_close(); /* a new connection: the TV shows the prompt to a client that has no token */
-        if (tv_connect(m.host, port) != 0 && s_ws.fd < 0) pair_end(0, "The TV does not answer: turn it on and check the address");
+        pair_start(m.host, port, plg_json_int(buf, "timeout_s", 45));
         return;
     }
     if (m.stale || !m.command[0] || !m.host[0]) return;
@@ -643,19 +855,19 @@ static void handle(const char *buf) {
         if (!plg_once(&m)) return;
         if (plg_streq(cmd, "Disconnect")) {
             release_held();
-            if (s_ws.fd >= 0) printf("[*] " ID ": disconnected from %s\n", s_tv.host);
+            if (s_ws.fd >= 0) printf("[*] " ID ": disconnected from %s\n", tv_name(s_tv.host));
             tv_close();
         } else if (tv_connect(m.host, port) != 0) {
-            printf("[-] " ID ": Connect to %s failed\n", m.host);
+            printf("[-] " ID ": Connect to %s failed\n", tv_name(m.host));
         }
         return;
     }
     if (plg_streq(cmd, "PowerOn") || plg_streq(cmd, "PowerOff") || plg_streq(cmd, "WakeOnLan")) {
         if (!plg_once(&m)) return;
-        char mac[32];
+        char mac[32], ip[16];
         plg_json_str(buf, "mac", mac, sizeof(mac));
         release_held();
-        if (plg_streq(cmd, "WakeOnLan")) wol_wake(s_data, m.host, mac, "", 0);
+        if (plg_streq(cmd, "WakeOnLan")) wol_wake_at(s_data, m.host, addr_of(m.host, ip), mac);
         else do_power(m.host, port, cmd, mac);
         power_sent(m.host, plg_streq(cmd, "PowerOff") ? PW_OFF : PW_ON);
         return;
@@ -689,9 +901,50 @@ static void handle(const char *buf) {
             s_held.last_ms = plg_mono_ms();
         }
     } else if (send_key(m.host, port, "Click", key) != 0) {
-        printf("[-] " ID ": %s not sent to %s\n", key, m.host);
+        printf("[-] " ID ": %s not sent to %s\n", key, tv_name(m.host));
     }
     if (plg_prefix(key, "KEY_POWER") && !m.is_repeat) power_sent(m.host, PW_UNKNOWN);
+}
+
+/* Datagrams for a TV whose address is being looked up, in their order */
+static struct { char host[64], buf[4096]; } s_wait[6];
+static int s_nwait;
+
+static void take(const char *buf) {
+    plg_msg_t m;
+    int wait = 0;
+    plg_parse(buf, &m);
+    if (m.host[0]) {
+        if (plg_streq(m.action, "start_pair")) name_of(m.host)->fresh = 1; /* the user checks the address */
+        wait = lookup_ip(name_of(m.host)) == 0;
+        for (int i = 0; i < s_nwait; i++) wait |= plg_streq(s_wait[i].host, m.host);
+    }
+    if (!wait) {
+        handle(buf);
+    } else if (m.is_repeat) {
+        return; /* the press is waiting */
+    } else if (s_nwait == (int)(sizeof(s_wait) / sizeof(s_wait[0]))) {
+        printf("[-] " ID ": too many commands at once\n");
+    } else {
+        snprintf(s_wait[s_nwait].host, sizeof(s_wait[0].host), "%s", m.host);
+        snprintf(s_wait[s_nwait++].buf, sizeof(s_wait[0].buf), "%s", buf);
+    }
+}
+
+/* 1: one of them was taken */
+static int take_waiting(void) {
+    int n = s_nwait;
+    static char buf[sizeof(s_wait[0].buf)];
+    for (int i = 0; i < s_nwait;) {
+        if (lookup_ip(name_of(s_wait[i].host)) == 0) {
+            i++;
+            continue;
+        }
+        memcpy(buf, s_wait[i].buf, sizeof(buf));
+        memmove(&s_wait[i], &s_wait[i + 1], (size_t)(--s_nwait - i) * sizeof(s_wait[0]));
+        handle(buf);
+    }
+    return s_nwait < n;
 }
 
 int main(int argc, char **argv) {
@@ -699,49 +952,69 @@ int main(int argc, char **argv) {
     int fd = plg_open(argc, argv, ID, path, sizeof(path));
     if (fd < 0) return 1;
     s_data = plg_data_dir(ID);
+    ipc_init(&s_ipc);
     const char *hub = getenv("HARMONY_HUB_SOCKET"); /* older firmware takes no reports: nothing to poll */
     int reports = hub && hub[0];
     char buf[4096];
     while (plg_running) {
-        struct pollfd pfd[3 + MAX_DEVS] = { { .fd = fd, .events = POLLIN }, { .fd = s_ws.fd, .events = POLLIN },
-                                            { .fd = s_inv.fd, .events = s_inv.sent ? POLLIN : POLLOUT } };
+        struct pollfd pfd[4 + MAX_DEVS + N_NAMES] = { { .fd = fd, .events = POLLIN }, { .fd = s_ws.fd, .events = POLLIN },
+                                            { .fd = s_inv.fd, .events = s_inv.sent ? POLLIN : POLLOUT },
+                                            { .fd = s_ipc.fd, .events = s_ipc.events } };
         int busy = s_held.key[0] || s_pair.host[0];
         uint64_t now = plg_mono_ms(), wake = ws_pending(&s_ws) ? now : now + (busy ? 100 : 1000);
         if (reports && report_at() < wake) wake = report_at();
         if (reports && s_inv.fd < 0 && s_inv.next < wake) wake = s_inv.next;
+        if (ipc_due(&s_ipc) < wake) wake = ipc_due(&s_ipc);
         for (int i = 0; i < MAX_DEVS; i++) {
             const watch_t *t = &s_watch[i];
             int asking = t->host[0] && t->stage != ST_IDLE;
-            pfd[3 + i] = (struct pollfd){ .fd = asking ? t->fd : -1, .events = t->stage == ST_CONNECT ? POLLOUT : POLLIN };
+            pfd[4 + i] = (struct pollfd){ .fd = asking ? t->fd : -1, .events = t->stage == ST_CONNECT ? POLLOUT : POLLIN };
             uint64_t at = asking ? t->deadline : t->due;
             if (t->host[0] && at < wake) wake = at;
         }
-        int pr = poll(pfd, 3 + MAX_DEVS, wake > now ? (int)(wake - now) : 0);
+        for (int i = 0; i < N_NAMES; i++) {
+            pfd[4 + MAX_DEVS + i] = (struct pollfd){ .fd = lookup_fd(&s_name[i]), .events = POLLIN };
+            if (lookup_due(&s_name[i]) < wake) wake = lookup_due(&s_name[i]);
+        }
+        int pr = poll(pfd, 4 + MAX_DEVS + N_NAMES, wake > now ? (int)(wake - now) : 0);
         if (pr < 0 && errno != EINTR) break;
+        for (int i = 0; i < N_NAMES; i++) {
+            int ended = lookup_step(&s_name[i], pr > 0 ? pfd[4 + MAX_DEVS + i].revents : 0);
+            watch_t *t = ended && s_name[i].ip.s_addr ? watch_of(s_name[i].host) : NULL;
+            if (t) t->ip = s_name[i].ip;
+        }
+        if (s_nwait && take_waiting()) { /* what poll() found may be about connections that are closed now */
+            continue;
+        }
         if (s_ws.fd >= 0 && (ws_pending(&s_ws) || (pfd[1].revents & (POLLIN | POLLHUP | POLLERR)))) pump(0);
         if (s_held.key[0] && plg_mono_ms() - s_held.last_ms > PLG_HOLD_DEADLINE_MS) {
             printf("[-] " ID ": %s had no repeat or release for %d ms, releasing it\n", s_held.key, PLG_HOLD_DEADLINE_MS);
             release_held();
         }
-        if (s_pair.host[0] && plg_mono_ms() > s_pair.until_ms) pair_end(0, "No answer on the TV: press Allow when it asks, then pair again");
+        int how = ipc_step(&s_ipc, pfd[3].fd == s_ipc.fd ? pfd[3].revents : 0);
+        if (how) pair_ipc(how);
+        pair_step();
         for (int i = 0; i < MAX_DEVS; i++) {
-            if (pfd[3 + i].revents) watch_event(&s_watch[i]);
+            if (pfd[4 + i].revents) watch_event(&s_watch[i]);
             if (s_watch[i].host[0]) watch_step(&s_watch[i], plg_mono_ms());
         }
-        if (s_inv.fd >= 0 && inv_step(&s_inv, pfd[2].revents, inv_device)) inv_done();
-        if (reports && s_inv.fd < 0 && plg_mono_ms() >= s_inv.next) {
-            s_nnew = 0;
-            inv_start(&s_inv);
+        if (s_inv.fd >= 0 && inv_step(&s_inv, pfd[2].revents, inv_device)) {
+            memcpy(s_set, s_set_new, sizeof(s_set));
+            s_nset = s_nset_new;
+            if (reports) inv_done();
         }
+        if (reports && s_inv.fd < 0 && plg_mono_ms() >= s_inv.next) list_read();
         /* a report only when no command waits: it could be a power command, and the report older */
         if (pr > 0 && (pfd[0].revents & POLLIN)) {
-            if (plg_recv(fd, buf, sizeof(buf), 0) > 0) handle(buf);
+            if (plg_recv(fd, buf, sizeof(buf), 0) > 0) take(buf);
         } else if (reports && plg_mono_ms() >= report_at()) {
             report(fd);
         }
     }
     for (int i = 0; i < MAX_DEVS; i++) watch_close(&s_watch[i]);
+    for (int i = 0; i < N_NAMES; i++) lookup_stop(&s_name[i]);
     if (s_inv.fd >= 0) close(s_inv.fd);
+    ipc_stop(&s_ipc);
     release_held();
     tv_close();
     close(fd);

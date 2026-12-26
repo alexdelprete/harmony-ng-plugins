@@ -16,12 +16,12 @@
   "pairing": {
     "supported": true,
     "type": "confirm",
-    "timeout_s": 45,
+    "timeout_s": 60,
     "title": "Pair Samsung TV",
     "button_label": "Pair with TV",
     "description": "The TV asks whether to allow the Hub as a remote control.",
     "host_label": "TV IP Address",
-    "instructions": "Turn the TV on, press Pair with TV, then choose Allow on the TV screen."
+    "instructions": "Turn the TV on, press Pair with TV, then choose Allow on the TV screen. A TV with IP Control asks a second question: press Pair with TV again for it. Choose Allow: if you refuse twice, the TV may block the Hub."
   },
   "device_definition": {
     "device_type": "samsungtv",
@@ -44,6 +44,18 @@
         "label": "MAC Address (optional, for Wake-on-LAN)",
         "type": "string",
         "placeholder": "learned while the TV is on"
+      },
+      {
+        "key": "ip_control",
+        "label": "Use IP Control when the TV has it",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "ip_control_port",
+        "label": "IP Control port (empty: 1516, then 1515)",
+        "type": "number",
+        "placeholder": "found when pairing"
       }
     ],
     "default_commands": [
