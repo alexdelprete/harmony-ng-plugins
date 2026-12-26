@@ -25,7 +25,8 @@ CI builds and tests it with the other plugins, so it stays correct.
    | `tls.h` | TLS client with the device's key pinned on first use (needs `"requires_libs": ["libbearssl.so.0"]`) |
    | `samsung_ipc.h` | Samsung IP Control (JSON-RPC over TLS) of TVs and soundbars, without waiting: a request runs inside the `poll()` loop |
    | `ws.h` | WebSocket client over TCP or TLS, ping check of an idle link (`ws_alive`) |
-   | `hub_devices.h` | the Hub's device list with each device's settings (`inv_start`, `inv_step`), state reports (`hub_state_add`, `hub_state_send`) |
+   | `upnp_volume.h` | volume and mute of a UPnP media renderer, without waiting; searching for devices (`ssdp_search`) |
+   | `hub_devices.h` | the Hub's device list with each device's settings (`inv_start`, `inv_step`), its inputs with `#define HUB_INPUTS`, state reports (`hub_state_add`, `hub_state_send`) |
 
    Examples: `sony-bravia` (HTTP), `samsung-tv` (WebSocket over TLS, held keys, confirm pairing),
    `lg-webos` (two WebSockets), `wol` (listen pairing with a host).

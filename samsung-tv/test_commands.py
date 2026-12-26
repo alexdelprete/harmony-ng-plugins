@@ -209,11 +209,7 @@ try:
     check('after a restart: HDMI 3 over IP Control at once', send('HDMI 3') is True and tv.input == 'HDMI3' and tv.ipc.methods(t) == ['inputSourceControl'])
 
     # ---- the remote connection is missing: keys over IP Control
-    tv.remote.srv.shutdown(2)
-    tv.remote.srv.close()
-    for c in tv.remote.open_conns():
-        c.close()
-    time.sleep(0.2)
+    tv.remote_off()
     t = time.time()
     check('no remote connection: Home over IP Control', send('Home') is True and tv.ipc.sets(t) == [('remoteKeyControl', {'remoteKey': 'firstScreen'})])
     v = tv.volume

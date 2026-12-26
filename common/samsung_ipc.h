@@ -134,7 +134,10 @@ PLG_FN void ipc_dial(ipc_t *c) {
     if (c->fd < 0) return; /* ipc_step() ends it */
     setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     fcntl(c->fd, F_SETFL, fcntl(c->fd, F_GETFL, 0) | O_NONBLOCK);
-    if (connect(c->fd, (struct sockaddr *)&sin, sizeof(sin)) != 0 && errno != EINPROGRESS) ipc_close(c);
+    if (connect(c->fd, (struct sockaddr *)&sin, sizeof(sin)) != 0 && errno != EINPROGRESS) {
+        ipc_close(c);
+        c->deadline = 0; /* no network: ipc_step() ends it at once */
+    }
 }
 
 /* Starts a request. params: "" or the inside of "params" without the token, e.g.

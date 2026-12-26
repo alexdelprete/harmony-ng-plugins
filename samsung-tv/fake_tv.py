@@ -1,19 +1,20 @@
 """A whole fake Samsung TV on 127.0.0.1 and a fake Hub, for the host tests of samsung-tv.
 
-FakeTv(work): the remote control (wss 8002), the information page (8001) and IP Control (1515, 1516
-with ipc_port), all with one state, so that a command over one of them shows in the others. Each can be
-missing. FakeHub(work): the device list (18089), and the replies and state reports of the plugin."""
+FakeTv(work): the remote control (wss 8002), the information page (8001), IP Control (1515, 1516
+with ipc_port) and UPnP (upnp=True: 9197), all with one state, so that a command over one of them shows
+in the others. Each can be missing. FakeHub(work): the device list (18089), and the replies and state reports of the plugin."""
 import http.server, json, os, queue, socket, sys, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts'))
 from fake_ws import FakeWsServer, wait_for  # noqa: E402
 from fake_ipc import FakeIpc, RpcError  # noqa: E402
+from fake_upnp import FakeUpnp  # noqa: E402
 
 HOST = '127.0.0.1'
 NO_METHOD, NOT_SUPPORTED, FAILED, REFUSED = -32601, -32001, -32002, -32003
 
 
 class FakeTv:
-    def __init__(self, work, ipc=True, ipc_port=1515):
+    def __init__(self, work, ipc=True, ipc_port=1515, upnp=False):
         self.power, self.screen, self.info = 'on', 'normal', True   # screen: normal, ambient, art; info: port 8001 answers
         self.power_state = True                                     # False: the page has no PowerState (before 2018)
         self.model = 'QE65Q90RATXZT'
@@ -32,6 +33,7 @@ class FakeTv:
         self.page = None
         self.page_on()
         self.ipc = FakeIpc(ipc_port, work, on_call=self.call) if ipc else None
+        self.upnp = FakeUpnp(self) if upnp else None
 
     # --- the remote control
     def _open(self, c):
@@ -47,6 +49,14 @@ class FakeTv:
 
     def pressed(self, since=0):
         return [(cmd, key) for t, cmd, key, _ in list(self.keys) if t > since]
+
+    def remote_off(self):
+        """The remote connection is gone: keys cannot be sent over it"""
+        self.remote.srv.shutdown(socket.SHUT_RDWR)
+        self.remote.srv.close()
+        for c in self.remote.open_conns():
+            c.close()
+        time.sleep(0.2)
 
     # --- the information page
     def page_on(self):

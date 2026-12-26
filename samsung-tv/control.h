@@ -9,13 +9,25 @@
 
 /* The methods the plugin knows. Their names are in the caps file, so the order can change. */
 enum { M_POWER, M_STATES, M_VIDEO, M_INPUT, M_PICTURE, M_SOUND, M_SPEAKER, M_EXTERNAL, M_BACKLIGHT, M_CONTRAST,
-       M_BRIGHTNESS, M_SHARPNESS, M_COLOR, M_TINT, M_ART, M_VOLSTEP, M_KEY, M_COUNT };
+       M_BRIGHTNESS, M_SHARPNESS, M_COLOR, M_TINT, M_ART, M_VOLSTEP, M_KEY, M_VOLUME, M_MUTE, M_APP, M_COUNT };
 static const char *const s_method[M_COUNT] = {
     "powerControl", "getTVStates", "getVideoStates", "inputSourceControl", "pictureModeControl", "soundModeControl",
     "speakerSelectControl", "externalSpeakerControl", "backlightControl", "contrastControl", "brightnessControl",
-    "sharpnessControl", "colorControl", "tintControl", "artModeControl", "volumeUpDnControl", "remoteKeyControl"
+    "sharpnessControl", "colorControl", "tintControl", "artModeControl", "volumeUpDnControl", "remoteKeyControl",
+    "directVolumeControl", "muteControl", "directAccessControl"
 };
 enum { CAN_READ = 1, CAN_SET = 2, CAN_NOT = 4 }; /* 0: unconfirmed */
+
+enum { V_SET, V_MUTE, V_STEP, V_TOGGLE }; /* volume_job(): the last two read the value first */
+
+/* The state for the Hub (state.h) */
+typedef struct {
+    char input[32], app[36];     /* as the TV names them. input counts only with app_known and no app */
+    int app_known, external;     /* external: another speaker than the TV's own is selected */
+    int volume, muted;           /* over UPnP; -1: not known */
+    int ipc_volume, ipc_muted;   /* over IP Control */
+    int power;                   /* over IP Control, for a TV without PowerState */
+} state_t;
 
 typedef struct {
     char host[64];        /* empty: a free slot */
@@ -29,14 +41,31 @@ typedef struct {
     int lookup;           /* a host name: look its address up again before the next request */
     int check;            /* what it can do is being read: the next one of s_checks, from 1 */
     uint64_t used;
+    upnp_at_t upnp;       /* the volume service, port 0: not found */
+    int find;             /* look for it: a pairing */
+    uint64_t upnp_rest;
+    state_t st;
+    int on;               /* it is being read */
+    int step, vol_step;   /* where the reads are */
+    int no_speaker;       /* getTVStates does not say which speaker is used */
+    int refused[2];
+    uint64_t ipc_at, vol_at, changed; /* the next reads; the last command that may change something */
+    uint64_t input_at, read_began, vol_began; /* a read that began before input_at is too old for the input */
 } tv_t;
 
 static tv_t s_tvs[MAX_DEVS + 2];
 
+static void state_clear(tv_t *tv) {
+    memset(&tv->st, 0, sizeof(tv->st));
+    tv->st.volume = tv->st.muted = tv->st.ipc_volume = tv->st.ipc_muted = -1;
+    tv->on = tv->step = tv->vol_step = 0;
+}
+
 static void caps_save(const tv_t *tv) {
-    char path[200], text[1000];
+    char path[200], text[1023];
     size_t n = (size_t)snprintf(text, sizeof(text), "model %s\nport %d\n", tv->model, tv->port);
     if (tv->speaker[0]) n += (size_t)snprintf(text + n, sizeof(text) - n, "speaker %s\n", tv->speaker);
+    if (tv->upnp.port) n += (size_t)snprintf(text + n, sizeof(text) - n, "upnp %d%s\n", tv->upnp.port, tv->upnp.path);
     for (int i = 0; i < M_COUNT; i++) {
         if (tv->can[i]) n += (size_t)snprintf(text + n, sizeof(text) - n, "%s %s%s%s\n", s_method[i], tv->can[i] & CAN_READ ? "r" : "",
                                               tv->can[i] & CAN_SET ? "s" : "", tv->can[i] & CAN_NOT ? "n" : "");
@@ -56,10 +85,23 @@ static void caps_load(tv_t *tv) {
         if (strcmp(l, "model") == 0) snprintf(tv->model, sizeof(tv->model), "%s", v);
         else if (strcmp(l, "port") == 0) tv->port = atoi(v);
         else if (strcmp(l, "speaker") == 0) snprintf(tv->speaker, sizeof(tv->speaker), "%s", v);
+        else if (strcmp(l, "upnp") == 0 && strchr(v, '/')) {
+            tv->upnp.port = atoi(v);
+            snprintf(tv->upnp.path, sizeof(tv->upnp.path), "%s", strchr(v, '/'));
+        }
         for (int i = 0; i < M_COUNT; i++) {
             if (strcmp(l, s_method[i]) != 0) continue;
             tv->can[i] = strchr(v, 'n') ? CAN_NOT : (unsigned char)((strchr(v, 'r') ? CAN_READ : 0) | (strchr(v, 's') ? CAN_SET : 0));
         }
+    }
+}
+
+/* The device's settings as in the Hub's list; the datagram of a command has them too */
+static void tv_setting(tv_t *tv) {
+    for (int i = 0; i < s_nset; i++) {
+        if (!plg_streq(s_set[i].host, tv->host)) continue;
+        tv->off = !s_set[i].ip_control;
+        if (s_set[i].port) tv->port = s_set[i].port;
     }
 }
 
@@ -91,7 +133,9 @@ static tv_t *tv_of(const char *host) {
     memset(tv, 0, sizeof(*tv));
     snprintf(tv->host, sizeof(tv->host), "%s", host);
     tv->used = plg_mono_ms();
+    state_clear(tv);
     caps_load(tv);
+    tv_setting(tv);
     return tv;
 }
 
@@ -104,7 +148,7 @@ static void caps_set(tv_t *tv, int m, unsigned char can) {
 
 /* Read once, when the TV is paired and when another model answers at its address. pictureModeControl
  * first: it shows whether a "no" of the others counts. Nothing is set: that could be seen or heard. */
-static const unsigned char s_checks[] = { M_PICTURE, M_STATES, M_VIDEO, M_POWER, M_INPUT, M_SOUND, M_SPEAKER, M_EXTERNAL };
+static const unsigned char s_checks[] = { M_PICTURE, M_STATES, M_VIDEO, M_POWER, M_INPUT, M_SOUND, M_SPEAKER, M_EXTERNAL, M_APP };
 
 static void check_start(tv_t *tv) {
     memset(tv->can, 0, sizeof(tv->can));
@@ -132,6 +176,7 @@ static void model_seen(const char *host, const char *model) {
     if (other) {
         printf("[*] " ID ": another TV than before: %s\n", tv_name(host));
         tv->speaker[0] = '\0';
+        tv->upnp.port = 0;
         check_start(tv);
     }
     if (tv->port) caps_save(tv);
@@ -150,7 +195,7 @@ static void tv_settings(const char *host, const char *buf) {
 /* ---- Requests ---- */
 
 /* Who waits for the answer */
-enum { WHO_NONE, WHO_PAIR, WHO_JOB, WHO_VIEW, WHO_CHECK };
+enum { WHO_NONE, WHO_PAIR, WHO_JOB, WHO_VIEW, WHO_CHECK, WHO_STATE };
 static int s_who;
 static int s_sock = -1; /* the plugin's socket: replies go out of it */
 
@@ -263,6 +308,10 @@ static char s_checking[64]; /* the TV whose abilities are being read */
 static struct { char host[64]; int method; } s_view; /* a "no" that counts only when the TV shows a normal picture */
 
 static void power_again(const char *id, const char *host, int port, int on);
+static void state_changed(const char *host, int input);
+static void state_answer(int how);
+static void state_step(void);
+static void key_sent(const char *host, const char *key);
 
 /* The first job is done */
 static void job_drop(void) {
@@ -289,8 +338,10 @@ static void job_other_way(const char *why) {
         job_end(0, why);
         return;
     }
-    if (send_key(j.host, j.port, "Click", j.key) == 0) job_end(1, "");
-    else job_end(0, remote_missing());
+    if (send_key(j.host, j.port, "Click", j.key) == 0) {
+        key_sent(j.host, j.key);
+        job_end(1, "");
+    } else job_end(0, remote_missing());
 }
 
 static void job_add(const job_t *j) {
@@ -458,6 +509,7 @@ static void job_answer(int how) {
             job_speaker(tv);
             return;
         }
+        if (j->params[0]) state_changed(j->host, j->method == M_INPUT || j->method == M_APP);
         job_end(1, "");
         return;
     }
@@ -523,10 +575,14 @@ static void control_answer(int how) {
     else if (who == WHO_JOB) job_answer(how);
     else if (who == WHO_VIEW) view_answer(how);
     else if (who == WHO_CHECK) check_answer(how);
+    else if (who == WHO_STATE) state_answer(how);
 }
 
-/* The next request, when none is running. Commands first, and nothing else while a key is held. */
+/* The next requests. Commands first, and nothing else while a key is held. */
+static void upnp_next(void);
+static void volume_job(const char *id, const char *host, int port, int kind, int value);
 static void control_step(void) {
+    upnp_next(); /* may leave a command to IP Control */
     /* a command that cannot go over IP Control does not wait for a request that runs, such as the TV's question */
     while (s_njobs && !(ipc_busy(&s_ipc) && s_who == WHO_JOB)) {
         job_t *j = &s_jobs[0];
@@ -547,14 +603,19 @@ static void control_step(void) {
         snprintf(s_checking, sizeof(s_checking), "%s", tv->host);
         if (ipc_missing(tv) || ipc_ask(tv, WHO_CHECK, s_method[s_checks[tv->check - 1]], "") != 0) tv->check = 0;
     }
+    state_step();
 }
 
-/* The remote connection did not take a key: IP Control has some of them */
+/* The remote connection did not take a key: IP Control has some of them, UPnP volume and mute */
 static void key_other_way(const plg_msg_t *m, int port, const char *key) {
     const char *why = remote_missing(), *name = lookup(s_ipc_keys, key);
     int step = plg_streq(key, "KEY_VOLUP") ? 1 : plg_streq(key, "KEY_VOLDOWN") ? -1 : 0;
     tv_t *tv = tv_of(m->host);
     printf("[-] " ID ": %s not sent to %s\n", key, tv_name(m->host));
+    if ((step || plg_streq(key, "KEY_MUTE")) && (ipc_missing(tv) || !step || tv->can[M_VOLSTEP] == CAN_NOT)) {
+        volume_job(plg_once(m) ? m->id : "", m->host, port, step ? V_STEP : V_TOGGLE, step);
+        return;
+    }
     if ((!name && !step) || ipc_missing(tv)) {
         if (plg_once(m)) plg_reply(s_sock, m, 0, why);
         return;

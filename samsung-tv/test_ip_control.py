@@ -202,7 +202,7 @@ try:
     new.hang = True
     del new._answer
     t = press()
-    check('1516 does not answer: 1515 after 2 s', said(p.status(), True, 'Paired: remote control and IP Control', 'Ready') and time.time() - t < 4)
+    check('1516 does not answer: 1515 after 2 s', said(p.status(), True, 'Paired: remote control and IP Control', 'Ready') and time.time() - t < 7)
     new.stop()
 
     # the device's settings

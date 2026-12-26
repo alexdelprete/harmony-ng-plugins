@@ -1,8 +1,9 @@
 # Samsung Smart TV (Tizen) Plugin
 
 Controls Samsung Smart TVs with Tizen (2016 and later models) over the TV's remote control
-WebSocket: every remote key, held keys, apps, text, power state, Wake-on-LAN. With IP Control, which
-many of these TVs also have, inputs, picture mode, sound mode and speaker are selected directly.
+WebSocket: every remote key, held keys, apps, text, power state, Wake-on-LAN. It sets the volume over
+UPnP. With IP Control, which many of these TVs also have, inputs, picture mode, sound mode and speaker
+are selected directly, and the Hub knows the input.
 
 ## Setup
 
@@ -57,6 +58,7 @@ refused with the reason. Pressing **Pair with TV** reads it again.
 |---|---|
 | `Up` `Down` `Left` `Right` `Select` `Back` `Exit` `Home` `Menu` `Tools` `Info` `Guide` `Captions` | `KEY_UP` ... `KEY_CAPTION` |
 | `VolumeUp` `VolumeDown` `VolumeMute` `ChannelUp` `ChannelDown` `LastChannel` `ChannelList` | volume and channels |
+| `Volume` 0-100, `MuteOn` `MuteOff` | set directly, over UPnP, else IP Control |
 | `Play` `Pause` `PlayPause` `Stop` `FastForward` `Rewind` `Record` | media keys |
 | `0`-`9` `Red` `Green` `Yellow` `Blue` `Input` `HDMI` `HDMI 1`-`HDMI 4` | numbers, colours, sources |
 | `KEY_<name>` | any Samsung key, as written (`KEY_AMBIENT`, `KEY_PMODE`, ...) |
@@ -91,7 +93,8 @@ Names of modes differ between models. For one that is missing here, add a comman
 | `speaker:<name>` | an external speaker by the name the TV shows |
 | `ip:<method> <name>=<value>` | any other IP Control method: `ip:energySavingSolutionControl energySavingSolution=Off` |
 
-When the remote connection does not work, the keys that IP Control has too go out over it.
+When the remote connection does not work, the keys that IP Control has too go out over it, and volume
+and mute over UPnP.
 
 ### Answers to the Hub
 
@@ -123,7 +126,16 @@ IP Control is paired, change the key code of the four commands to `PLUGIN:samsun
 Turn on **Settings > General > Network > Expert Settings > Power On with Mobile** (name varies
 by year). The plugin learns the TV's MAC while it is on; or set **MAC Address** on the device.
 
-## Power state
+## Volume
+
+`Volume`, `MuteOn` and `MuteOff` need no pairing: they use UPnP, which the plugin finds by itself.
+`VolumeUp` and `VolumeDown` stay remote keys, because the TV repeats a held key itself.
+
+With a soundbar as the TV's speaker the TV changes the soundbar, but it does not notice when the volume
+was changed on the soundbar. It then shows an old value, and setting that same value may do nothing. For a
+Samsung soundbar on the network use its own plugin for the volume.
+
+## State
 
 With firmware that has the `plugin_state` capability the plugin tells the Hub whether the TV is on,
 also when it was switched with its own remote. Set the device's **State source** to the plugin
@@ -150,15 +162,28 @@ the pairing, does not open the remote control connection and does not wake the T
   2 to 8 s after it was woken.
 - A TV before 2018 is known to be off (it is silent), but not to be on.
 - A TV that lost its network looks like one that is off.
-- Input, volume and app are not reported: the TV does not give them reliably here.
 - Remote keys never wait for these requests. A command over IP Control waits for the one that runs, usually 50 ms.
+
+While the TV is on, these are read every 10 s, and 1, 2 and 4 s after a command that may change them:
+
+| | From | Unknown when |
+|---|---|---|
+| input | IP Control | no IP Control, an app is on the screen, the TV does not say whether one is, or right after an input command |
+| app | IP Control | no app, or one that the TV's own short list does not have |
+| volume, muted | UPnP, else IP Control | an external speaker is selected (known only with IP Control) |
+
+- The input is reported under the name it has in the device's list of inputs on the Hub. The plugin finds
+  it by the command of that input: a `samsung-tv` command, or an infrared one whose name says it
+  (`HDMI 1`, `InputHdmi1`). Without a list it is the plugin's own name, such as `HDMI 2`.
+- In standby nothing but the power is asked, so the plugin does not keep the TV awake.
+- TVs before 2018 do not say over port 8001 whether they are on. With IP Control the plugin asks there.
 
 ## What is tested
 
 | | |
 |---|---|
-| On a real TV (QE65Q90R, 2019) | remote keys, power on and off, power state, Wake-on-LAN; pairing IP Control from a Hub (port 1515, about 50 ms for each request), also on a TV that was paired before; with it `HDMI 1`-`HDMI 4` and `TV`, the picture modes standard and movie, the sound modes standard and amplify |
-| Against a simulated TV only | the other commands over IP Control |
+| On a real TV (QE65Q90R, 2019) | remote keys, power on and off, power state, Wake-on-LAN; pairing IP Control from a Hub (port 1515, about 50 ms for each request), also on a TV that was paired before; with it `HDMI 1`-`HDMI 4` and `TV`, the picture modes standard and movie, the sound modes standard and amplify; input, app and power in the state, also after its own remote and after its network was gone; the volume and mute keys with a soundbar as its speaker; reading and setting the volume over UPnP, from a computer |
+| Against a simulated TV only | the other commands over IP Control, `Volume`, `MuteOn` and `MuteOff`, and the volume in the state (our TV plays through a soundbar) |
 | Needs a tester | IP Control on 2020 and later models (port 1516), 2016 to 2018 models, The Frame. The names of `PictureFilmmaker`, `PictureEco`, `SoundMovie`, `SoundMusic` and `SpeakerOptical` and the ranges of the picture settings are reported by others |
 
 ## Notes
@@ -168,6 +193,7 @@ the pairing, does not open the remote control connection and does not wake the T
   **Pair with TV** trusts a new one. The TV then asks again, because a new key does not get the old tokens.
 - The tokens are in `token-<ip>` and `ipc-token-<ip>`, readable by the plugins only. What the TV can do
   is in `caps-<ip>`.
+- UPnP is plain HTTP on the local network. Its address is in `caps-<ip>` too.
 - Needs Hub firmware with the shared BearSSL (`libbearssl.so.0`): the Hub refuses the install
   on older firmware.
 - Protocol as implemented by [samsungtvws](https://github.com/xchwarze/samsung-tv-ws-api) (MIT).

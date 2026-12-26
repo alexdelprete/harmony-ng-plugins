@@ -3,7 +3,7 @@
   "name": "Samsung Smart TV (Tizen)",
   "version": "1.3.0",
   "author": "Harmony-NG Community",
-  "description": "Control Samsung Smart TVs (Tizen, 2016 and later) over the local network: every remote key with holds, apps, text, power state, Wake-on-LAN for PowerOn, and with IP Control direct inputs, picture, sound and speaker.",
+  "description": "Control Samsung Smart TVs (Tizen, 2016 and later) over the local network: every remote key with holds, apps, text, volume, power state, Wake-on-LAN for PowerOn, and with IP Control direct inputs, picture, sound and speaker.",
   "homepage": "https://github.com/Harmony-NG/harmony-ng-plugins/tree/main/samsung-tv",
   "min_harmony_version": "4.0.0",
   "entrypoint": "bin/samsung_tv",
@@ -119,6 +119,22 @@
       {
         "name": "VolumeMute",
         "keyCode": "PLUGIN:samsung-tv:VolumeMute"
+      },
+      {
+        "name": "Volume",
+        "keyCode": "PLUGIN:samsung-tv:Volume",
+        "range": [
+          0,
+          100
+        ]
+      },
+      {
+        "name": "MuteOn",
+        "keyCode": "PLUGIN:samsung-tv:MuteOn"
+      },
+      {
+        "name": "MuteOff",
+        "keyCode": "PLUGIN:samsung-tv:MuteOff"
       },
       {
         "name": "ChannelUp",

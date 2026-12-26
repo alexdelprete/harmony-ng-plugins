@@ -7,10 +7,12 @@
 #define PRIVATE_LOG
 #include <net/if.h>
 #include <sys/ioctl.h>
+#define HUB_INPUTS input_command /* the device's inputs, for the state report */
 #include "hub_devices.h"
 #include "lookup.h"
 #include "tls.h"
 #include "samsung_ipc.h"
+#include "upnp_volume.h"
 #include "ws.h"
 #include "wol.h"
 
@@ -396,7 +398,11 @@ typedef struct {
     char buf[4096];
 } watch_t;
 
-typedef struct { char id[64], host[64]; } hdev_t;
+typedef struct {
+    char id[64], host[64];
+    int n_in;
+    struct { char name[64], value[32]; } in[12]; /* its inputs: the name on the Hub, and the TV's */
+} hdev_t;
 
 /* The IP Control settings of every samsung-tv device: a pairing datagram does not carry them */
 typedef struct { char host[64]; int ip_control, port; } set_t;
@@ -614,6 +620,7 @@ static void watch_step(watch_t *t, uint64_t now) {
     if (t->stage == ST_IDLE && now >= t->due) poll_start(t, now);
 }
 
+static const char *input_value(const char *cmd);
 static void inv_device(const char *dev, const char *cfg) {
     char v[64], host[64];
     plg_json_str(dev, "plugin", v, sizeof(v));
@@ -636,6 +643,12 @@ static void inv_device(const char *dev, const char *cfg) {
     plg_json_str(dev, "id", d->id, sizeof(d->id));
     snprintf(d->host, sizeof(d->host), "%s", host);
     for (int i = 0; i < s_nnew; i++) if (strcmp(s_new[i].id, d->id) == 0) return; /* refused with the whole report */
+    const char *name, *cmd, *value;
+    for (int i = 0; d->n_in < (int)(sizeof(d->in) / sizeof(d->in[0])) && (name = inv_input(&s_inv, i, &cmd)); i++) {
+        value = input_value(cmd);
+        snprintf(d->in[d->n_in].name, sizeof(d->in[0].name), "%s", name);
+        snprintf(d->in[d->n_in++].value, sizeof(d->in[0].value), "%.31s", value ? value : "");
+    }
     if (d->id[0] && d->host[0]) s_nnew++;
 }
 
@@ -656,7 +669,7 @@ static watch_t *watch_take(const char *host) {
 /* The whole list was read: it replaces the devices known until now. A TV that stays keeps its state. */
 static void inv_done(void) {
     int same = s_nnew == s_ndev;
-    for (int i = 0; same && i < s_ndev; i++) same = !strcmp(s_new[i].id, s_dev[i].id) && !strcmp(s_new[i].host, s_dev[i].host);
+    for (int i = 0; same && i < s_ndev; i++) same = !memcmp(&s_new[i], &s_dev[i], sizeof(s_new[i]));
     if (same) return;
     memcpy(s_dev, s_new, sizeof(s_dev));
     s_ndev = s_nnew;
@@ -694,13 +707,16 @@ static uint64_t report_at(void) {
     return s_reported && at < s_reported + REPORT_GAP_MS ? s_reported + REPORT_GAP_MS : at;
 }
 
+static void state_report(const hdev_t *d, const watch_t *t, hub_state_t *h);
 /* Every device each time; none left: an empty report, once */
 static void report(int fd) {
     for (int i = 0; i < s_ndev; i++) {
         const watch_t *t = watch_of(s_dev[i].host);
         if (!t) continue;
-        hub_state_add(&(hub_state_t){.id = s_dev[i].id, .available = t->available, .volume = -1, .muted = -1,
-                                     .power = t->power == PW_ON ? "on" : t->power == PW_OFF ? "off" : "unknown"});
+        hub_state_t h = {.id = s_dev[i].id, .available = t->available, .volume = -1, .muted = -1,
+                         .power = t->power == PW_ON ? "on" : t->power == PW_OFF ? "off" : "unknown"};
+        state_report(&s_dev[i], t, &h);
+        hub_state_add(&h);
     }
     errno = 0; /* hub_state_send() does not say whether the Hub took it */
     hub_state_send(fd, ID);
@@ -730,6 +746,7 @@ static int ipc_token(const char *host, char *out, size_t sz) {
 }
 
 #include "control.h"
+#include "state.h"
 
 /* Asks the port for the TV's state. Without a token, or with an old one, the TV refuses that without
  * a question on its screen: IP Control is there. */
@@ -764,6 +781,7 @@ static void pair_check(void) {
     tv->off = tv->bad_token = 0;
     ipc_rest(&s_ipc, tv->ip, 0);
     check_start(tv);
+    tv->find = 1;
 }
 
 /* A request of the pairing ended */
@@ -822,10 +840,10 @@ static void pair_step(void) {
     if (s_pair.stage == PAIR_CHECK) {
         tv_t *tv = tv_of(s_pair.host);
         char msg[200];
-        if (tv->check) return;
-        snprintf(msg, sizeof(msg), "Paired: remote control and IP Control%s%s%s%s. Ready", tv->can[M_INPUT] & CAN_READ ? ", inputs" : "",
+        if (tv->check || tv->find) return;
+        snprintf(msg, sizeof(msg), "Paired: remote control and IP Control%s%s%s%s%s. Ready", tv->can[M_INPUT] & CAN_READ ? ", inputs" : "",
                  tv->can[M_PICTURE] & CAN_READ ? ", picture" : "", tv->can[M_SOUND] & CAN_READ ? ", sound" : "",
-                 tv->can[M_SPEAKER] & CAN_READ ? ", speaker" : "");
+                 tv->can[M_SPEAKER] & CAN_READ ? ", speaker" : "", tv->upnp.port ? ", volume" : "");
         pair_end(1, msg);
         return;
     }
@@ -922,10 +940,11 @@ static void handle(const char *buf) {
         if (!plg_once(&m)) return;
         release_held();
         int sent = (plg_prefix(cmd, "text:") ? send_text(m.host, port, cmd + 5) : launch_app(m.host, port, strchr(cmd, ':') + 1)) == 0;
+        if (sent && !plg_prefix(cmd, "text:")) state_changed(m.host, 1);
         plg_reply(s_sock, &m, sent, sent ? "" : remote_missing());
         return;
     }
-    if (control_command(&m, port)) return;
+    if (volume_command(&m, port) || control_command(&m, port)) return;
 
     const char *key = map_key(cmd);
     if (!key) {
@@ -948,6 +967,7 @@ static void handle(const char *buf) {
         key_other_way(&m, port, key);
         return;
     }
+    key_sent(m.host, key);
     if (hold) {
         snprintf(s_held.key, sizeof(s_held.key), "%s", key);
         s_held.last_ms = plg_mono_ms();
@@ -1003,35 +1023,39 @@ int main(int argc, char **argv) {
     if (fd < 0) return 1;
     s_data = plg_data_dir(ID);
     ipc_init(&s_ipc);
+    upnp_init(&s_upnp);
     s_sock = fd;
     const char *hub = getenv("HARMONY_HUB_SOCKET"); /* older firmware takes no reports: nothing to poll */
     int reports = hub && hub[0];
     char buf[4096];
     while (plg_running) {
-        struct pollfd pfd[4 + MAX_WATCH + N_NAMES] = { { .fd = fd, .events = POLLIN }, { .fd = s_ws.fd, .events = POLLIN },
+        struct pollfd pfd[5 + MAX_WATCH + N_NAMES] = { { .fd = fd, .events = POLLIN }, { .fd = s_ws.fd, .events = POLLIN },
                                             { .fd = s_inv.fd, .events = s_inv.sent ? POLLIN : POLLOUT },
-                                            { .fd = s_ipc.fd, .events = s_ipc.events } };
+                                            { .fd = s_ipc.fd, .events = s_ipc.events },
+                                            { .fd = s_upnp.fd, .events = s_upnp.events } };
         int busy = s_held.key[0] || s_pair.host[0];
         uint64_t now = plg_mono_ms(), wake = ws_pending(&s_ws) ? now : now + (busy ? 100 : 1000);
         if (reports && report_at() < wake) wake = report_at();
         if (reports && s_inv.fd < 0 && s_inv.next < wake) wake = s_inv.next;
         if (ipc_due(&s_ipc) < wake) wake = ipc_due(&s_ipc);
+        if (upnp_due(&s_upnp) < wake) wake = upnp_due(&s_upnp);
+        if (reports && state_due() < wake) wake = state_due();
         for (int i = 0; i < MAX_WATCH; i++) {
             const watch_t *t = &s_watch[i];
             int asking = t->host[0] && t->stage != ST_IDLE;
-            pfd[4 + i] = (struct pollfd){ .fd = asking ? t->fd : -1, .events = t->stage == ST_CONNECT ? POLLOUT : POLLIN };
+            pfd[5 + i] = (struct pollfd){ .fd = asking ? t->fd : -1, .events = t->stage == ST_CONNECT ? POLLOUT : POLLIN };
             uint64_t at = asking ? t->deadline : t->due;
             if (t->host[0] && at < wake) wake = at;
             if (t->wake_until && t->wake_next < wake) wake = t->wake_next;
         }
         for (int i = 0; i < N_NAMES; i++) {
-            pfd[4 + MAX_WATCH + i] = (struct pollfd){ .fd = lookup_fd(&s_name[i]), .events = POLLIN };
+            pfd[5 + MAX_WATCH + i] = (struct pollfd){ .fd = lookup_fd(&s_name[i]), .events = POLLIN };
             if (lookup_due(&s_name[i]) < wake) wake = lookup_due(&s_name[i]);
         }
-        int pr = poll(pfd, 4 + MAX_WATCH + N_NAMES, wake > now ? (int)(wake - now) : 0);
+        int pr = poll(pfd, 5 + MAX_WATCH + N_NAMES, wake > now ? (int)(wake - now) : 0);
         if (pr < 0 && errno != EINTR) break;
         for (int i = 0; i < N_NAMES; i++) {
-            int ended = lookup_step(&s_name[i], pr > 0 ? pfd[4 + MAX_WATCH + i].revents : 0);
+            int ended = lookup_step(&s_name[i], pr > 0 ? pfd[5 + MAX_WATCH + i].revents : 0);
             watch_t *t = ended && s_name[i].ip.s_addr ? watch_of(s_name[i].host) : NULL;
             if (t) t->ip = s_name[i].ip;
         }
@@ -1046,14 +1070,17 @@ int main(int argc, char **argv) {
         }
         int how = ipc_step(&s_ipc, pfd[3].fd == s_ipc.fd ? pfd[3].revents : 0);
         if (how) control_answer(how);
+        how = upnp_step(&s_upnp, pfd[4].fd == s_upnp.fd ? pfd[4].revents : 0);
+        if (how) upnp_answer(how);
         pair_step();
         for (int i = 0; i < MAX_WATCH; i++) {
-            if (pfd[4 + i].revents) watch_event(&s_watch[i]);
+            if (pfd[5 + i].revents) watch_event(&s_watch[i]);
             if (s_watch[i].host[0]) watch_step(&s_watch[i], plg_mono_ms());
         }
         if (s_inv.fd >= 0 && inv_step(&s_inv, pfd[2].revents, inv_device)) {
             memcpy(s_set, s_set_new, sizeof(s_set));
             s_nset = s_nset_new;
+            for (size_t i = 0; i < sizeof(s_tvs) / sizeof(s_tvs[0]); i++) if (s_tvs[i].host[0]) tv_setting(&s_tvs[i]);
             if (reports) inv_done();
         }
         if (reports && s_inv.fd < 0 && plg_mono_ms() >= s_inv.next) list_read();
@@ -1072,6 +1099,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < N_NAMES; i++) lookup_stop(&s_name[i]);
     if (s_inv.fd >= 0) close(s_inv.fd);
     ipc_stop(&s_ipc);
+    upnp_stop(&s_upnp);
     release_held();
     tv_close();
     close(fd);
