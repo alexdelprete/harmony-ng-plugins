@@ -3,7 +3,7 @@
  * UPnP. One poll() loop, no threads: nothing here waits for a soundbar.
  *
  * bar.h: what is known of each soundbar, and one request to it. ipc.h: IP Control. jobs.h: the commands.
- * ir_key.h: a key of the remote by infrared. wam.h: the connection of the older ones. This file: finding out what a soundbar has, its events and state, the search, main(). */
+ * ir_key.h: a key of the remote by infrared. wam.h: the connection of the older ones. "samsung_soundbar --probe <host>" prints what a soundbar has. This file: finding out what a soundbar has, its events and state, the search, main(). */
 #define ID "samsung-soundbar"
 #define PRIVATE_LOG
 #define HUB_INPUTS input_command
@@ -431,10 +431,11 @@ static void find_stop(void) {
 
 static void find_end(int ok, const char *msg) {
     char config[100] = "";
-    int several = s_find.stage != FIND_CHECK && s_find.hits > 1; /* no addresses in the log */
+    int several = !s_probe && s_find.stage != FIND_CHECK && s_find.hits > 1; /* no addresses in the log */
     if (ok && s_find.fill) snprintf(config, sizeof(config), "\"host\": \"%s\"", s_find.host);
     find_stop();
-    plg_status(ID, ok, "start_pair", ok ? "done" : "error", msg, config);
+    if (s_probe) plg_running = 0;
+    else plg_status(ID, ok, "start_pair", ok ? "done" : "error", msg, config);
     printf("[%c] " ID ": %s\n", ok ? '+' : '-', several ? "Several soundbars found, enter the address of one" : msg);
 }
 
@@ -595,10 +596,45 @@ static void handle(const char *buf) {
     command(b, &m, buf);
 }
 
+/* For a report about a model we do not have: no address, MAC, token or ID in it */
+static void probe_print(int out, const bar_t *b) {
+    static const char *const way[] = {"WAM", "IP Control", "UPnP"};
+    if (b->tv) {
+        dprintf(out, "This is a TV\n");
+        return;
+    }
+    if (!b->found) {
+        dprintf(out, "%s\n", b->ipc_off ? "IP Control is there, but switched off" : "No soundbar answers");
+        return;
+    }
+    dprintf(out, "Model: %s\nFirmware: %s\nConnections:", b->model[0] ? b->model : "unknown", b->version[0] ? b->version : "unknown");
+    if (b->wam) dprintf(out, " WAM (%d)", b->wam);
+    if (b->ipc) dprintf(out, " IP Control (%d, %d ms)", b->ipc, b->ipc_ms);
+    if (b->upnp.port) dprintf(out, " UPnP (%d%s)", b->upnp.port, b->upnp.path);
+    dprintf(out, "%s\n", b->ipc_off ? " IP Control (switched off)" : "");
+    for (int f = 0; f < F_COUNT; f++) {
+        if (f == F_MODEL || f == F_VERSION) continue;
+        dprintf(out, "%-8s", s_wam[f].name);
+        for (int w = 0; w < W_COUNT; w++) {
+            int c = b->can[w][f];
+            if (c) dprintf(out, " %s: %s;", way[w], c & CAN_NOT ? "no" : c & CAN_SET ? "read and set" : c & CAN_NOT_SET ? "read only" : "read, setting not tried");
+        }
+        if (f == F_FEATURE) dprintf(out, " inputs: %s; not: %s\n", b->has[0] ? b->has : "-", b->hasnt[0] ? b->hasnt : "-");
+        else dprintf(out, " %s\n", f == F_EQLIST ? b->eqs : b->cur[f][0] ? b->cur[f] : "-");
+    }
+}
+
 int main(int argc, char **argv) {
-    char path[128];
-    int fd = plg_open(argc, argv, ID, path, sizeof(path));
-    if (fd < 0) return 1;
+    char path[128] = "";
+    int out = -1, fd = -1;
+    if (argc == 3 && strcmp(argv[1], "--probe") == 0) {
+        s_probe = 1;
+        out = dup(1); /* the messages of the check have addresses in them */
+        signal(SIGPIPE, SIG_IGN);
+        if (out < 0 || !freopen("/dev/null", "w", stdout)) return 1;
+    } else if ((fd = plg_open(argc, argv, ID, path, sizeof(path))) < 0) {
+        return 1;
+    }
     s_data = plg_data_dir(ID);
     s_sock = fd;
     upnp_init(&s_upnp);
@@ -606,7 +642,8 @@ int main(int argc, char **argv) {
     ipc_init(&s_ipc);
     for (size_t i = 0; i < sizeof(s_bars) / sizeof(s_bars[0]); i++) s_bars[i].cmd.fd = s_bars[i].ev.fd = s_bars[i].slow.fd = -1;
     const char *hub = getenv("HARMONY_HUB_SOCKET"); /* older firmware takes no reports: nothing to follow */
-    int reports = hub && hub[0];
+    int reports = !s_probe && hub && hub[0];
+    if (s_probe) find_start(argv[2]);
     char buf[4096];
     static char msg[WAM_MSG];
     enum { P_SOCK, P_INV, P_UPNP, P_DESC, P_IPC, P_KEY, P_SSDP, P_BARS = P_SSDP + 2, N_BARS = sizeof(s_bars) / sizeof(s_bars[0]), P_NAMES = P_BARS + 3 * N_BARS, P_COUNT = P_NAMES + N_BARS };
@@ -683,6 +720,11 @@ int main(int argc, char **argv) {
         for (int i = 0; i < N_BARS; i++) for (int k = 0; k < 20 && s_bars[i].host[0] && bar_go(&s_bars[i], plg_mono_ms()); k++) {}
         /* a report only when no command waits: it could change the state, and the report be older */
         if (reports && !got && plg_mono_ms() >= report_at()) report(fd);
+    }
+    if (s_probe) {
+        const bar_t *b = bar_of(argv[2]);
+        probe_print(out, b);
+        return b->found ? 0 : 1;
     }
     for (int i = 0; i < N_BARS; i++) bar_close(&s_bars[i]), lookup_stop(&s_bars[i].name);
     if (s_inv.fd >= 0) close(s_inv.fd);

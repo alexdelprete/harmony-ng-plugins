@@ -2,7 +2,7 @@
 """samsung-soundbar against a fake soundbar with WAM (scripts/fake_wam.py). Built with short times, see
 scripts/run_host_tests.sh. Usage: test_soundbar.py <binary> <work dir> [part]
 part: commands, sound, state or finding; all without it"""
-import http.server, json, os, sys, threading, time
+import http.server, json, os, subprocess, sys, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, '..', 'scripts'), os.path.join(HERE, '..', 'samsung-tv')]
 from fake_tv import FakeHub, Remote, wait_for  # noqa: E402
@@ -478,6 +478,16 @@ def finding():
     check('a TV: said', st and not st['ok'] and 'Smart TV plugin' in st['message'])
     tv.shutdown()
     tv.server_close()
+
+    out = subprocess.run([BIN, '--probe', HOST], env=dict(os.environ, HARMONY_PLUGIN_DATA=os.path.join(WORK, 'probe')), capture_output=True, text=True)
+    check('--probe with nothing there', out.returncode == 1 and 'No soundbar answers' in out.stdout)
+    bar.start()
+    n = len(bar.calls)
+    out = subprocess.run([BIN, '--probe', HOST], env=dict(os.environ, HARMONY_PLUGIN_DATA=os.path.join(WORK, 'probe')), capture_output=True, text=True)
+    check('--probe', out.returncode == 0 and all(w in out.stdout for w in ('Model: HW-Q90R', 'WAM (56001)', 'WAM: read, setting not tried; optical', '1=POP')))
+    check('nothing private in it, and nothing set', not any(w in out.stdout for w in (HOST, 'AA:BB', 'Living')) and all(m.startswith('Get') for _, m, _, _ in bar.calls[n:]))
+    print(out.stdout)
+    bar.stop()
 
     # searching
     class Dev: volume, mute = 5, False

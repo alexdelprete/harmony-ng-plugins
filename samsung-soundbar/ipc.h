@@ -42,14 +42,16 @@ static int token_may(bar_t *b, uint64_t now) {
 static int ipc_send(bar_t *b) {
     char token[200] = "", path[200], pin[200];
     uint64_t now = plg_mono_ms();
-    int trust = b->detect && b->user_check;
+    int trust = b->detect && b->user_check && !s_probe;
     ipc_file(b, "ipc-pin", pin, sizeof(pin));
+    if (s_probe && access(pin, F_OK) != 0) pin[0] = '\0'; /* --probe writes no file */
     ipc_file(b, "ipc-token", path, sizeof(path));
     s_ipc.x.got[0] = '\0';
     if (b->token[0]) snprintf(token, sizeof(token), "%s", b->token);
     else if (plg_read_file(path, token, sizeof(token)) < 0) token[0] = '\0';
     s_ask.token = b->bad_token || !token[0];
     if (s_ask.token) {
+        if (s_probe && access(path, F_OK) == 0) return A_TOKEN; /* a new one could end the one of the running plugin */
         if (!token_may(b, now)) return A_TOKEN;
         return ipc_start(&s_ipc, b->ip, IPC_PORT, pin, trust, "createAccessToken", "", NULL, IPC_ANSWER_MS) == 0 ? 0 : A_GONE;
     }
@@ -138,7 +140,7 @@ static void ipc_done(int how) {
         ipc_str(&s_ipc, "AccessToken", v, sizeof(v));
         if (how == IPC_OK && v[0]) {
             ipc_file(b, "ipc-token", path, sizeof(path));
-            snprintf(b->token, sizeof(b->token), "%s", plg_write_file(path, v, 0600) != 0 ? v : "");
+            snprintf(b->token, sizeof(b->token), "%s", s_probe || plg_write_file(path, v, 0600) != 0 ? v : "");
             b->bad_token = b->ipc_off = 0;
             s_ask.again = 1;
             r = ipc_send(b);

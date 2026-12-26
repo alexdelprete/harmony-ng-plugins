@@ -116,6 +116,7 @@ typedef struct {
 #define MAX_DEVS 8
 static bar_t s_bars[MAX_DEVS + 2];
 static const char *s_data;
+static int s_probe;       /* --probe: the check runs without a Hub */
 static int s_dirty;       /* there is something new to report */
 static upnp_t s_upnp;     /* one request at a time, for all soundbars */
 static bar_t *s_upnp_bar; /* whose */
@@ -153,6 +154,7 @@ static void caps_path(const bar_t *b, char *out, size_t sz) {
 static void caps_save(const bar_t *b) {
     static const char *const way[] = {"wam", "ipc", "upnp"};
     char path[200], text[1279];
+    if (s_probe) return; /* the running plugin has its own */
     size_t n = (size_t)snprintf(text, sizeof(text), "model %s\nversion %s\nwam %d\nipc %d\nupnp %d%s\ntv %s\nno %s\nhas %s\nhasnt %s\n", b->model, b->version, b->wam, b->ipc,
                                 b->upnp.port, b->upnp.path, b->tv_in, b->no, b->has, b->hasnt);
     for (int w = 0; w < W_COUNT; w++) {
@@ -340,7 +342,7 @@ static const char *bar_addr(const bar_t *b, char ip[16]) {
 /* Its MAC address, for Wake-on-LAN */
 static void bar_learn(const bar_t *b) {
     char ip[16];
-    wol_learn_at(s_data, b->host, bar_addr(b, ip));
+    if (!s_probe) wol_learn_at(s_data, b->host, bar_addr(b, ip));
 }
 
 static int bar_wake(const bar_t *b) {
