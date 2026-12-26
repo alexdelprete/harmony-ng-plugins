@@ -101,9 +101,10 @@ static uint64_t state_due(void) {
 /* What is read, in this order. 0: that was all. */
 static int state_method(const tv_t *tv, const watch_t *t, int step) {
     if (step == 0) return t->power != PW_ON && tv->can[M_POWER] != CAN_NOT ? M_POWER + 1 : -1; /* no PowerState (before 2018) */
-    if (step == 1) return tv->can[M_STATES] != CAN_NOT ? M_STATES + 1 : tv->can[M_INPUT] != CAN_NOT ? M_INPUT + 1 : -1;
-    if (step == 2) return tv->no_speaker && tv->can[M_SPEAKER] != CAN_NOT ? M_SPEAKER + 1 : -1;
-    if (step == 3) return tv->can[M_APP] != CAN_NOT ? M_APP + 1 : -1;
+    if (step == 1) return tv->frame && tv->can[M_ART] != CAN_NOT ? M_ART + 1 : -1;
+    if (step == 2) return tv->can[M_STATES] != CAN_NOT ? M_STATES + 1 : tv->can[M_INPUT] != CAN_NOT ? M_INPUT + 1 : -1;
+    if (step == 3) return tv->no_speaker && tv->can[M_SPEAKER] != CAN_NOT ? M_SPEAKER + 1 : -1;
+    if (step == 4) return tv->can[M_APP] != CAN_NOT ? M_APP + 1 : -1;
     return 0;
 }
 
@@ -139,6 +140,15 @@ static void state_answer(int how) {
             tv->step = 0;
             tv->ipc_at = next_read(tv, plg_mono_ms());
         }
+    } else if (m == M_ART) {
+        ipc_str(&s_ipc, "artMode", v, sizeof(v));
+        st.art = ok && plg_streq(v, "artModeOn");
+        if (st.art) { /* the rest is not there now */
+            tv->step = 0;
+            tv->ipc_at = next_read(tv, plg_mono_ms());
+            st.input[0] = st.app[0] = '\0';
+            st.app_known = 0;
+        }
     } else if (m == M_APP) {
         ipc_str(&s_ipc, "applicationName", v, sizeof(v));
         st.app_known = ok && v[0];
@@ -169,9 +179,9 @@ static void state_answer(int how) {
         st.app_known = 0;
     }
     /* a function this TV may not have: "no such method", or refused three times */
-    if (ok) tv->refused[m == M_APP] = 0;
+    if (ok) tv->refused[m] = 0;
     if (how == IPC_ERROR && (s_ipc.code == IPC_E_NO_METHOD || s_ipc.code == IPC_E_NOT_SUPPORTED ||
-                             (s_ipc.code == IPC_E_REFUSED && ++tv->refused[m == M_APP] >= 3)) && !s_view.host[0]) {
+                             (s_ipc.code == IPC_E_REFUSED && m != M_ART && ++tv->refused[m] >= 3)) && !s_view.host[0]) {
         snprintf(s_view.host, sizeof(s_view.host), "%s", tv->host);
         s_view.method = m;
     }
@@ -352,7 +362,8 @@ static void state_report(const hdev_t *d, const watch_t *t, hub_state_t *h) {
     const tv_t *tv = tv_of(d->host);
     const state_t *s = &tv->st;
     if (t->power == PW_UNKNOWN && t->available && s->power != PW_UNKNOWN) h->power = s->power == PW_ON ? "on" : "off";
-    if (!tv->on || strcmp(h->power, "off") == 0) return;
+    if (s->art && tv->art_off && tv->on && strcmp(h->power, "on") == 0) h->power = "off";
+    if (!tv->on || s->art || strcmp(h->power, "off") == 0) return;
     h->app = s->app;
     if (!s->external) {
         h->volume = tv->upnp.port ? s->volume : s->ipc_volume;

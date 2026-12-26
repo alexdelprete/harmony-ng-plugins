@@ -111,9 +111,7 @@ static int detect_run(bar_t *b) {
     if (b->detect == D_UPNP) {
         upnp_find(&s_upnp, b->ip);
     } else {
-        s_upnp.ip = b->ip;
-        s_upnp.searched = 1; /* only this address */
-        upnp_describe(&s_upnp, 8001, "/api/v2/");
+        upnp_http(&s_upnp, b->ip, 8001, "GET", "/api/v2/");
     }
     return 1;
 }

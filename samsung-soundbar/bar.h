@@ -531,9 +531,7 @@ static int ask(bar_t *b, int what, int w, int f, const char *value) {
     }
     if (rc == 0 && w == W_WAM) rc = ask_wam(b, f, value);
     else if (rc == 0 && f == F_VERSION) {
-        s_upnp.ip = b->ip;
-        s_upnp.searched = 1; /* only this address */
-        upnp_describe(&s_upnp, 8001, "/api/v2/");
+        upnp_http(&s_upnp, b->ip, 8001, "GET", "/api/v2/");
         s_upnp_bar = b;
     } else if (rc == 0) {
         rc = f == F_VOLUME ? upnp_ask(&s_upnp, b->ip, &b->upnp, value ? "SetVolume" : "GetVolume", value ? "DesiredVolume" : NULL, value ? atoi(value) : 0)
@@ -576,7 +574,7 @@ static void upnp_done(int how) {
     if (!b) return;
     if (b->asking == FOR_DETECT && b->detect == D_PAGE) {
         char type[32], model[32];
-        const char *page = s_upnp.code == 200 ? s_upnp.in : "";
+        const char *page = how == UPNP_OK ? s_upnp.in : "";
         plg_json_str(page, "type", type, sizeof(type));
         plg_json_str(page, "modelName", model, sizeof(model));
         b->tv = plg_streq(type, "Samsung SmartTV") && !plg_prefix(model, "HW-");
@@ -593,7 +591,7 @@ static void upnp_done(int how) {
     }
     if (b->fn == F_VERSION) { /* without a page or a version in it: not asked again until it was away */
         char version[32] = "";
-        if (s_upnp.code == 200) plg_json_str(s_upnp.in, "firmwareVersion", version, sizeof(version));
+        if (how == UPNP_OK) plg_json_str(s_upnp.in, "firmwareVersion", version, sizeof(version));
         int has = version[0] && !plg_streq(version, "Unknown");
         learn(b, F_VERSION, has ? version : "-");
         answered(b, has ? A_OK : A_REFUSED);

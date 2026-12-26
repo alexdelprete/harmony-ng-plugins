@@ -57,6 +57,12 @@
         "label": "IP Control port (empty: 1516, then 1515)",
         "type": "number",
         "placeholder": "found when pairing"
+      },
+      {
+        "key": "art_mode_off",
+        "label": "The Frame: report Art Mode as off, and PowerOn ends it",
+        "type": "boolean",
+        "default": true
       }
     ],
     "default_commands": [
@@ -425,6 +431,14 @@
           -15,
           15
         ]
+      },
+      {
+        "name": "ArtModeOn",
+        "keyCode": "PLUGIN:samsung-tv:ArtModeOn"
+      },
+      {
+        "name": "ArtModeOff",
+        "keyCode": "PLUGIN:samsung-tv:ArtModeOff"
       },
       {
         "name": "Reboot",

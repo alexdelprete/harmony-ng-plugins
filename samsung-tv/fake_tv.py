@@ -22,6 +22,11 @@ class FakeTv:
         self.volume, self.mute, self.app = 9, False, 'unknown'
         self.speakers = [{'deviceName': 'HW-Q90R', 'deviceId': 'ID-1'}]
         self.levels = {'backlight': 25, 'contrast': 45, 'brightness': 0, 'sharpness': 10, 'color': 25, 'tint': 0}
+        self.frame = False      # The Frame: screen 'art' is its Art Mode
+        self.art_standby = False    # its page says "standby" then
+        self.apps = {'11101200001': 'Netflix', '111299001912': 'YouTube', '3201910019365': 'Prime Video', '9Xy.Arte': 'ARTE'}
+        self.app_http, self.app_list = True, True   # port 8001 starts apps; the TV sends its list
+        self.app_calls, self.launched, self.lists = [], [], 0
         self.no = {}            # method: the error code it always gives
         self.inputs = ['TV', 'HDMI1', 'HDMI2', 'HDMI3', 'HDMI4']
         self.states_speaker = True    # False: getTVStates leaves "speakerSelect" out
@@ -41,6 +46,16 @@ class FakeTv:
 
     def _text(self, c, text):
         m = json.loads(text)
+        event = m['params'].get('event')
+        if event == 'ed.installedApp.get':
+            self.lists += 1
+            if self.app_list:
+                c.send({'data': {'data': [{'appId': i, 'app_type': 2, 'icon': '/opt/share/webappservice/apps_icon/FirstScreen/%s/250x250.png' % i,
+                                           'is_lock': 0, 'name': n} for i, n in self.apps.items()]}, 'event': event, 'from': 'host'})
+            return
+        if event == 'ed.apps.launch':
+            self.launched.append(m['params']['data']['appId'])
+            return
         with self.lock:
             self.keys.append((time.time(), m['params'].get('Cmd'), m['params'].get('DataOfCmd'), m))
         k = m['params'].get('DataOfCmd')
@@ -63,6 +78,18 @@ class FakeTv:
         tv = self
 
         class H(http.server.BaseHTTPRequestHandler):
+            def app(self):
+                i = self.path.rsplit('/', 1)[1]
+                tv.app_calls.append((self.command, i))
+                code = 200 if tv.app_http and i in tv.apps else 404
+                if code == 200:
+                    tv.app = tv.apps[i] if self.command == 'POST' else 'unknown'
+                self.send_response(code)
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'{}')
+            do_POST = do_DELETE = app
+
             def do_GET(self):
                 tv.gets += 1
                 body = json.dumps(tv.page_body()).encode()
@@ -81,7 +108,8 @@ class FakeTv:
         threading.Thread(target=self.page.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
 
     def page_body(self):
-        d = {'FrameTVSupport': 'false', 'PowerState': self.power, 'model': '19_FAKE', 'modelName': self.model, 'type': 'Samsung SmartTV'}
+        power = 'standby' if self.screen == 'art' and self.art_standby else self.power
+        d = {'FrameTVSupport': 'true' if self.frame else 'false', 'PowerState': power, 'model': '19_FAKE', 'modelName': self.model, 'type': 'Samsung SmartTV'}
         if not self.power_state:
             del d['PowerState']
         return {'device': d}
@@ -109,6 +137,12 @@ class FakeTv:
         one = {'pictureModeControl': 'pictureMode', 'soundModeControl': 'soundMode', 'inputSourceControl': 'inputSource',
                'speakerSelectControl': 'speakerSelect', 'directVolumeControl': 'volume', 'muteControl': 'mute'}
         levels = {n + 'Control': n for n in self.levels}
+        if method == 'artModeControl':
+            if not self.frame:
+                raise RpcError(REFUSED)
+            if p:
+                self.screen = 'art' if p['artMode'] == 'artModeOn' else 'normal'
+            return {'artMode': 'artModeOn' if self.screen == 'art' else 'artModeOff'}
         gone = self.screen != 'normal' and (method in levels or method in one)
         if gone:
             raise RpcError(NO_METHOD)

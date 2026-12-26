@@ -62,7 +62,8 @@ refused with the reason. Pressing **Pair with TV** reads it again.
 | `Play` `Pause` `PlayPause` `Stop` `FastForward` `Rewind` `Record` | media keys |
 | `0`-`9` `Red` `Green` `Yellow` `Blue` `Input` `HDMI` `HDMI 1`-`HDMI 4` | numbers, colours, sources |
 | `KEY_<name>` | any Samsung key, as written (`KEY_AMBIENT`, `KEY_PMODE`, ...) |
-| `app:<name or id>` | launch an app: `youtube`, `netflix`, `prime`, `disney`, `spotify`, `plex`, `appletv`, `max`, `twitch`, `browser`, or a Samsung app id (`app:3201907018807`) |
+| `app:<name or id>` | start an app, see [Apps](#apps) |
+| `stop:<name or id>` | close an app |
 | `text:<text>` | type into the text field on screen |
 | `PowerOn` | on already: nothing. Standby: IP Control, else the power key. Off the network: Wake-on-LAN, again every 5 s for up to 45 s until the TV answers |
 | `PowerOff` | IP Control, else the power key while the TV is on (it toggles, so not in standby) |
@@ -83,6 +84,7 @@ need it. Commands marked optional are not on a new device: add the ones you want
 | `SoundStandard` `SoundAmplify` `SoundMovie` `SoundMusic` | sound mode (optional) |
 | `SpeakerTV` `SpeakerOptical` `SpeakerExternal` | speaker (optional). `SpeakerExternal`: the device in the TV's list, with several the one used last |
 | `Backlight` 0-50, `Contrast` 0-50, `Brightness` -5-5, `Sharpness` 0-20, `Color` 0-50, `Tint` -15-15 | picture settings, with a value (optional) |
+| `ArtModeOn` `ArtModeOff` | The Frame only (optional) |
 | `Reboot` | restarts the TV (optional) |
 
 Names of modes differ between models. For one that is missing here, add a command of your own:
@@ -107,6 +109,31 @@ reason. For a remote key it only says that the key was sent, because the TV neve
 
 A held remote button holds the key on the TV (`Press`, then `Release`): the TV repeats it
 itself, and the plugin releases it when no repeat or release came for 600 ms.
+
+## Apps
+
+`app:youtube` starts an app by its name, `stop:youtube` closes it. Any app that is installed on the TV works
+under the name the TV shows, without regard to capitals and spaces: `app:Prime Video`, `app:primevideo`.
+Short names that always work: `youtube`, `netflix`, `prime`, `disney`, `spotify`, `plex`, `appletv`,
+`max`, `twitch`, `browser`. A Samsung app ID works too: `app:111299001912`.
+
+- The ID of an app differs by model and region, so the plugin asks the TV for its list of apps. That needs
+  **Pair with TV**; the short names and IDs also work without it.
+- The plugin asks for the app on port 8001 of the TV, and learns there when it is not installed. A TV that
+  does not start it there gets the command over the remote connection, which gives no answer.
+- An app that was installed a moment ago is found after about 30 s.
+
+## The Frame
+
+A Frame in Art Mode is on, but nobody watches it. With IP Control the plugin reads Art Mode, and with
+**The Frame: report Art Mode as off, and PowerOn ends it** (on by default):
+
+- Art Mode is reported as `off`, so an activity that needs the TV switches it on.
+- `PowerOn` ends Art Mode and shows a normal picture.
+- `PowerOff` switches the TV off completely, also from Art Mode.
+
+With the setting off, Art Mode counts as `on` and `PowerOn` leaves it alone. `ArtModeOn` and `ArtModeOff`
+set it directly. Without IP Control the plugin cannot see or change Art Mode.
 
 ## HDMI inputs
 
@@ -178,13 +205,25 @@ While the TV is on, these are read every 10 s, and 1, 2 and 4 s after a command 
 - In standby nothing but the power is asked, so the plugin does not keep the TV awake.
 - TVs before 2018 do not say over port 8001 whether they are on. With IP Control the plugin asks there.
 
+## A report about your TV
+
+The plugin's program can print what a TV has. It only reads: it sets nothing, shows no question on the TV,
+and prints no address, token or ID. On the Hub:
+
+```
+LD_LIBRARY_PATH=/data/harmony/lib HARMONY_PLUGIN_DATA=/data/harmony/plugin-data/samsung-tv \
+  /data/harmony/plugins/samsung-tv/bin/samsung_tv --probe <host name or IP address>
+```
+
+Please add its output to an issue about a model that is not listed below.
+
 ## What is tested
 
 | | |
 |---|---|
-| On a real TV (QE65Q90R, 2019) | remote keys, power on and off, power state, Wake-on-LAN; pairing IP Control from a Hub (port 1515, about 50 ms for each request), also on a TV that was paired before; with it `HDMI 1`-`HDMI 4` and `TV`, the picture modes standard and movie, the sound modes standard and amplify; input, app and power in the state, also after its own remote and after its network was gone; the volume and mute keys with a soundbar as its speaker; reading and setting the volume over UPnP, from a computer |
-| Against a simulated TV only | the other commands over IP Control, `Volume`, `MuteOn` and `MuteOff`, and the volume in the state (our TV plays through a soundbar) |
-| Needs a tester | IP Control on 2020 and later models (port 1516), 2016 to 2018 models, The Frame. The names of `PictureFilmmaker`, `PictureEco`, `SoundMovie`, `SoundMusic` and `SpeakerOptical` and the ranges of the picture settings are reported by others |
+| On a real TV (QE65Q90R, 2019) | remote keys, power on and off, power state, Wake-on-LAN; pairing IP Control from a Hub (port 1515, about 50 ms for each request), also on a TV that was paired before; with it `HDMI 1`-`HDMI 4` and `TV`, the picture modes standard and movie, the sound modes standard and amplify; input, app and power in the state, also after its own remote and after its network was gone; the volume and mute keys with a soundbar as its speaker; reading and setting the volume over UPnP, from a computer; `app:youtube` and `stop:youtube` |
+| Against a simulated TV only | the other commands over IP Control, `Volume`, `MuteOn` and `MuteOff`, and the volume in the state (our TV plays through a soundbar), other apps by name, Art Mode |
+| Needs a tester | IP Control on 2020 and later models (port 1516), 2016 to 2018 models, The Frame and its Art Mode. The names of `PictureFilmmaker`, `PictureEco`, `SoundMovie`, `SoundMusic` and `SpeakerOptical` and the ranges of the picture settings are reported by others |
 
 ## Notes
 

@@ -125,6 +125,8 @@ build_tv samsung-tv samsung_tv.c test_fake_samsung.py -DIDLE_PING_MS=1500 -DHUB_
     -DHOLD_REPORT_MS=1800 -include "$ROOT/samsung-tv/test_net.h"
 build_tv samsung-tv samsung_tv.c test_ip_control.py -DHUB_API_PORT=18089
 build_tv samsung-tv samsung_tv.c test_commands.py -DHUB_API_PORT=18089 -DIPC_REST_MS=2000
+build_tv samsung-tv samsung_tv.c test_apps.py -DHUB_API_PORT=18089 -DINVENTORY_MS=500 -DPOLL_MS=400 -DHEARTBEAT_MS=2500 -DHOLD_REPORT_MS=1800 \
+    -DPOLL_SILENT_MS=800 -DPOLL_FAST_MS=150 -DFAST_FOR_MS=2500 -DREAD_MS=1000 -DREAD_SOON_MS=300 -DLIST_OLD_MS=1500 -DIPC_REST_MS=2000
 build_tv samsung-tv samsung_tv.c test_wake.py -DHUB_API_PORT=18089 -DWAKE_FOR_MS=12000
 build_tv samsung-tv samsung_tv.c test_state.py -DHUB_API_PORT=18089 -DINVENTORY_MS=500 -DPOLL_MS=400 -DPOLL_SILENT_MS=800 \
     -DPOLL_FAST_MS=150 -DFAST_FOR_MS=2500 -DPOLL_WAIT_MS=500 -DHEARTBEAT_MS=2500 -DHOLD_REPORT_MS=1800 -DREAD_MS=1000 \

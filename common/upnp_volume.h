@@ -161,6 +161,18 @@ PLG_FN void upnp_describe(upnp_t *u, int port, const char *path) {
     upnp_dial(u, port);
 }
 
+/* Another request to such a device, without a body. upnp_step() then gives UPNP_OK for HTTP 200, UPNP_ERROR
+ * for another code, and the answer is in "in". */
+PLG_FN void upnp_http(upnp_t *u, struct in_addr ip, int port, const char *method, const char *path) {
+    char host[16] = "";
+    inet_ntop(AF_INET, &ip, host, sizeof(host));
+    int n = snprintf(u->out, sizeof(u->out), "%s %s HTTP/1.1\r\nHost: %s:%d\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", method, path, host, port);
+    u->out_len = n > 0 && (size_t)n < sizeof(u->out) ? (size_t)n : 0;
+    u->ip = ip;
+    u->finding = 0;
+    upnp_dial(u, port);
+}
+
 /* Looks for the volume service of the device at ip */
 PLG_FN void upnp_find(upnp_t *u, struct in_addr ip) {
     u->ip = ip;

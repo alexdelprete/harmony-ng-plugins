@@ -61,7 +61,9 @@ def allow():
 
 
 def on_text(c, text):
-    TV.msgs.put(json.loads(text))
+    m = json.loads(text)
+    if m['params'].get('event') != 'ed.installedApp.get':   # a TV that does not send its list of apps
+        TV.msgs.put(m)
 
 
 class Rest(http.server.BaseHTTPRequestHandler):
@@ -177,7 +179,7 @@ try:
 
     p.send('app:netflix', 'press', config=cfg)
     p.send('app:netflix', 'release', config=cfg)
-    m = TV.next()
+    m = TV.next(4)
     check('app:netflix -> ed.apps.launch 3201907018807 once',
           m and m['params']['event'] == 'ed.apps.launch' and m['params']['data']['appId'] == '3201907018807'
           and TV.next(0.5) is None)

@@ -27,6 +27,7 @@ typedef struct {
     int volume, muted;           /* over UPnP; -1: not known */
     int ipc_volume, ipc_muted;   /* over IP Control */
     int power;                   /* over IP Control, for a TV without PowerState */
+    int art;                     /* The Frame shows art */
 } state_t;
 
 typedef struct {
@@ -37,6 +38,8 @@ typedef struct {
     unsigned char can[M_COUNT];
     char speaker[64];     /* the external speaker used last */
     int off;              /* IP Control is turned off in the device's settings */
+    int frame;            /* The Frame: it has an Art Mode */
+    int art_off;          /* the setting: Art Mode counts as off */
     int bad_token;        /* the TV rejected the token: until the next pairing (or start) */
     int lookup;           /* a host name: look its address up again before the next request */
     int check;            /* what it can do is being read: the next one of s_checks, from 1 */
@@ -48,7 +51,7 @@ typedef struct {
     int on;               /* it is being read */
     int step, vol_step;   /* where the reads are */
     int no_speaker;       /* getTVStates does not say which speaker is used */
-    int refused[2];
+    int refused[M_COUNT];
     uint64_t ipc_at, vol_at, changed; /* the next reads; the last command that may change something */
     uint64_t input_at, read_began, vol_began; /* a read that began before input_at is too old for the input */
 } tv_t;
@@ -63,7 +66,9 @@ static void state_clear(tv_t *tv) {
 
 static void caps_save(const tv_t *tv) {
     char path[200], text[1023];
+    if (s_probe) return; /* the running plugin has its own */
     size_t n = (size_t)snprintf(text, sizeof(text), "model %s\nport %d\n", tv->model, tv->port);
+    if (tv->frame) n += (size_t)snprintf(text + n, sizeof(text) - n, "frame 1\n");
     if (tv->speaker[0]) n += (size_t)snprintf(text + n, sizeof(text) - n, "speaker %s\n", tv->speaker);
     if (tv->upnp.port) n += (size_t)snprintf(text + n, sizeof(text) - n, "upnp %d%s\n", tv->upnp.port, tv->upnp.path);
     for (int i = 0; i < M_COUNT; i++) {
@@ -84,6 +89,7 @@ static void caps_load(tv_t *tv) {
         *v++ = '\0';
         if (strcmp(l, "model") == 0) snprintf(tv->model, sizeof(tv->model), "%s", v);
         else if (strcmp(l, "port") == 0) tv->port = atoi(v);
+        else if (strcmp(l, "frame") == 0) tv->frame = 1;
         else if (strcmp(l, "speaker") == 0) snprintf(tv->speaker, sizeof(tv->speaker), "%s", v);
         else if (strcmp(l, "upnp") == 0 && strchr(v, '/')) {
             tv->upnp.port = atoi(v);
@@ -101,6 +107,7 @@ static void tv_setting(tv_t *tv) {
     for (int i = 0; i < s_nset; i++) {
         if (!plg_streq(s_set[i].host, tv->host)) continue;
         tv->off = !s_set[i].ip_control;
+        tv->art_off = s_set[i].art_off;
         if (s_set[i].port) tv->port = s_set[i].port;
     }
 }
@@ -133,6 +140,7 @@ static tv_t *tv_of(const char *host) {
     memset(tv, 0, sizeof(*tv));
     snprintf(tv->host, sizeof(tv->host), "%s", host);
     tv->used = plg_mono_ms();
+    tv->art_off = 1;
     state_clear(tv);
     caps_load(tv);
     tv_setting(tv);
@@ -167,14 +175,22 @@ static void page_str(const char *page, const char *key, char *out, size_t sz) {
     ipc_text(out);
 }
 
-/* The information page named the TV's model */
-static void model_seen(const char *host, const char *model) {
+/* The information page names the TV's model */
+static void model_seen(const char *host, const char *page) {
     tv_t *tv = tv_of(host);
-    if (strcmp(tv->model, model) == 0) return;
+    char model[32], v[8];
+    page_str(page, "FrameTVSupport", v, sizeof(v));
+    int frame = v[0] ? strcmp(v, "true") == 0 : tv->frame, was = tv->frame;
+    tv->frame = frame;
+    page_str(page, "modelName", model, sizeof(model));
+    if (!model[0] || strcmp(tv->model, model) == 0) {
+        if (frame != was && tv->port) caps_save(tv);
+        return;
+    }
     int other = tv->model[0] != '\0';
     snprintf(tv->model, sizeof(tv->model), "%s", model);
     if (other) {
-        printf("[*] " ID ": another TV than before: %s\n", tv_name(host));
+        if (!s_probe) printf("[*] " ID ": another TV than before: %s\n", tv_name(host));
         tv->speaker[0] = '\0';
         tv->upnp.port = 0;
         check_start(tv);
@@ -188,6 +204,8 @@ static void tv_settings(const char *host, const char *buf) {
     char v[8];
     plg_json_str(buf, "ip_control", v, sizeof(v));
     tv->off = v[0] && !plg_json_true(buf, "ip_control");
+    plg_json_str(buf, "art_mode_off", v, sizeof(v));
+    tv->art_off = !v[0] || plg_json_true(buf, "art_mode_off");
     int port = (int)plg_json_num(buf, "ip_control_port", 0, 1, 65535);
     if (port && port != tv->port) tv->port = port;
 }
@@ -264,6 +282,7 @@ static const act_t s_acts[] = {
     {"SoundMovie", M_SOUND, "soundMode", "Movie", NULL}, {"SoundMusic", M_SOUND, "soundMode", "Music", NULL},
     {"SpeakerTV", M_SPEAKER, "speakerSelect", "Internal", NULL},
     {"SpeakerOptical", M_SPEAKER, "speakerSelect", "AudioOut/Optical", NULL},
+    {"ArtModeOn", M_ART, "artMode", "artModeOn", NULL}, {"ArtModeOff", M_ART, "artMode", "artModeOff", NULL},
     {"Reboot", M_POWER, "power", "reboot", NULL},
     {NULL, 0, NULL, NULL, NULL}
 };
@@ -290,7 +309,8 @@ static const map_t s_ipc_keys[] = {
 };
 
 /* A command on its way over IP Control */
-enum { J_SET, J_SPEAKERS, J_POWER }; /* J_SPEAKERS: reads the list of external speakers first */
+/* J_SPEAKERS reads the list of external speakers first, J_ART whether Art Mode is on, to end it */
+enum { J_SET, J_SPEAKERS, J_POWER, J_ART };
 typedef struct {
     char id[32];          /* for the reply */
     char host[64];
@@ -332,6 +352,10 @@ static void job_other_way(const char *why) {
     if (j.kind == J_POWER) { /* KEY_POWER toggles: the TV is asked first whether it is still needed */
         job_drop();
         power_again(j.id, j.host, j.port, j.on);
+        return;
+    }
+    if (j.kind == J_ART) { /* whether there is art is not known, but the TV is on */
+        job_end(1, "");
         return;
     }
     if (!j.key[0]) {
@@ -413,6 +437,15 @@ static int control_command(const plg_msg_t *m, int port) {
     return 1;
 }
 
+#define ART_OFF "\"artMode\":\"artModeOff\""
+
+/* PowerOn on a Frame that is on: Art Mode ends */
+static int art_ends(tv_t *tv) {
+    return tv->frame && tv->art_off && !ipc_missing(tv) && tv->can[M_ART] != CAN_NOT;
+}
+
+static void art_end(const char *id, const char *host, int kind);
+
 /* The external speakers of the TV: "deviceName" and "deviceId" in one object each */
 static void job_speaker(tv_t *tv) {
     job_t *j = &s_jobs[0];
@@ -466,8 +499,24 @@ static void job_answer(int how) {
             job_speaker(tv);
             return;
         }
-        if (j->params[0]) state_changed(j->host, j->method == M_INPUT || j->method == M_APP);
+        if (j->kind == J_ART) {
+            ipc_str(&s_ipc, "artMode", why, sizeof(why));
+            if (plg_streq(why, "artModeOn")) {
+                j->kind = J_SET;
+                snprintf(j->params, sizeof(j->params), ART_OFF);
+                return;
+            }
+        }
+        if (j->params[0]) state_changed(j->host, j->method == M_INPUT || j->method == M_APP || j->method == M_ART);
+        int art = j->kind == J_POWER && j->on && art_ends(tv); /* it may wake up with its art */
+        char host[64];
+        snprintf(host, sizeof(host), "%s", j->host);
         job_end(1, "");
+        if (art) art_end("", host, J_SET);
+        return;
+    }
+    if (j->kind == J_ART) {
+        job_other_way("");
         return;
     }
     if (how == IPC_GONE) {
@@ -490,6 +539,20 @@ static void job_answer(int how) {
     if (s_ipc.code == IPC_E_PARAMS) printf("[-] " ID ": %s takes other parameters for %s\n", tv_name(j->host), j->name);
     snprintf(why, sizeof(why), "The TV refused %.60s now", j->what[0] ? j->what : j->name);
     job_end(0, why);
+}
+
+/* The end of Art Mode for a PowerOn. id: who waits for the reply, "": nobody */
+static void art_end(const char *id, const char *host, int kind) {
+    job_t j;
+    memset(&j, 0, sizeof(j));
+    snprintf(j.id, sizeof(j.id), "%s", id);
+    snprintf(j.host, sizeof(j.host), "%s", host);
+    snprintf(j.name, sizeof(j.name), "%s", s_method[M_ART]);
+    snprintf(j.params, sizeof(j.params), "%s", kind == J_ART ? "" : ART_OFF);
+    snprintf(j.what, sizeof(j.what), "to end Art Mode");
+    j.kind = kind;
+    j.method = M_ART;
+    job_add(&j);
 }
 
 /* An answer to "is there a normal picture": pictureModeControl is one of the functions that go in
@@ -546,6 +609,7 @@ static void control_step(void) {
         tv_t *tv = tv_of(j->host);
         const char *why = ipc_missing(tv);
         if (!why && j->method >= 0 && !j->own && tv->can[j->method] == CAN_NOT) why = "This TV does not have this function";
+        if (!why && j->method == M_ART && tv->model[0] && !tv->frame) why = "Only The Frame has an Art Mode";
         if (why) job_other_way(why);
         else if (ipc_busy(&s_ipc)) break;
         else if (ipc_ask(tv, WHO_JOB, j->name, j->kind == J_SPEAKERS ? "" : j->params) != 0) job_other_way("The TV does not answer");
@@ -666,13 +730,17 @@ static void power_key(watch_t *t, int on, int gone) {
  * goes on with another poll. */
 static void power_decide(watch_t *t, int how) {
     if (t->cmd == PW_OFF) {
-        if (how == A_STANDBY) power_reply(t, 1, "");
+        if (how == A_STANDBY && tv_of(t->host)->frame && power_ipc(t, 0)) look_now(t, PW_OFF); /* some say so with art on the screen */
+        else if (how == A_STANDBY) power_reply(t, 1, "");
         else if (how == A_NOT_ASKED) power_reply(t, 0, "The Hub does not reach the TV");
         else if (how != A_SILENT && power_ipc(t, 0)) look_now(t, PW_OFF);
         else power_key(t, 0, how == A_SILENT); /* it toggles, so never in standby */
         return;
     }
-    if (how == A_ON) {
+    if (how == A_ON && art_ends(tv_of(t->host))) {
+        art_end(t->cmd_id, t->host, J_ART);
+        t->cmd = PW_UNKNOWN; /* the reply comes with the job */
+    } else if (how == A_ON) {
         power_reply(t, 1, "");
     } else if (how == A_STANDBY || (how == A_NO_STATE && !t->cmd_key && !ipc_missing(tv_of(t->host)))) {
         if (power_ipc(t, 1)) look_now(t, PW_ON);
