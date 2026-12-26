@@ -111,6 +111,9 @@ typedef struct {
     int vol_want, vol_delta, max_volume; /* vol_want: -1 none */
     char mac[32], sound_ir[1000]; /* sound_ir: the infrared code of its SOUND MODE key */
     uint64_t wake_until, wake_next;
+    /* an event of the Hub: it is read often until then, or until it goes on or off */
+    uint64_t look_until, look_next, still_at; /* still_at: its state is reported then also when it stayed the same */
+    int look_was;
 } bar_t;
 
 #define MAX_DEVS 8

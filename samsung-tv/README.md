@@ -205,6 +205,19 @@ While the TV is on, these are read every 10 s, and 1, 2 and 4 s after a command 
 - In standby nothing but the power is asked, so the plugin does not keep the TV awake.
 - TVs before 2018 do not say over port 8001 whether they are on. With IP Control the plugin asks there.
 
+### Commands that go another way
+
+On a Hub with the `plugin_events` capability the plugin hears of commands that did not go through it, such as
+an infrared one of a combined device. It then only reads the TV, and sends nothing:
+
+- After a power command, also one for a device that is linked to the TV, the TV is asked every 0.5 s for up to 15 s.
+- After an input or volume command these are read 1, 2 and 4 s later.
+- When a power or input command changed nothing, the state is reported once more after 2.5 s, so a step
+  that waits for it (`"complete": "verified"`) can send the command again.
+- A change in the Hub's device list counts at once.
+
+Older firmware sends no events. The plugin then sees such a change with its usual reads.
+
 ## A report about your TV
 
 The plugin's program can print what a TV has. It only reads: it sets nothing, shows no question on the TV,
@@ -221,7 +234,7 @@ Please add its output to an issue about a model that is not listed below.
 
 | | |
 |---|---|
-| On a real TV (QE65Q90R, 2019) | remote keys, power on and off, power state, Wake-on-LAN; pairing IP Control from a Hub (port 1515, about 50 ms for each request), also on a TV that was paired before; with it `HDMI 1`-`HDMI 4` and `TV`, the picture modes standard and movie, the sound modes standard and amplify; input, app and power in the state, also after its own remote and after its network was gone; the volume and mute keys with a soundbar as its speaker; reading and setting the volume over UPnP, from a computer; `app:youtube` and `stop:youtube` |
+| On a real TV (QE65Q90R, 2019) | remote keys, power on and off, power state, Wake-on-LAN; pairing IP Control from a Hub (port 1515, about 50 ms for each request), also on a TV that was paired before; with it `HDMI 1`-`HDMI 4` and `TV`, the picture modes standard and movie, the sound modes standard and amplify; input, app and power in the state, also after its own remote and after its network was gone; the volume and mute keys with a soundbar as its speaker; reading and setting the volume over UPnP, from a computer; `app:youtube` and `stop:youtube`; an input command by infrared, seen through the events of the Hub |
 | Against a simulated TV only | the other commands over IP Control, `Volume`, `MuteOn` and `MuteOff`, and the volume in the state (our TV plays through a soundbar), other apps by name, Art Mode |
 | Needs a tester | IP Control on 2020 and later models (port 1516), 2016 to 2018 models, The Frame and its Art Mode. The names of `PictureFilmmaker`, `PictureEco`, `SoundMovie`, `SoundMusic` and `SpeakerOptical` and the ranges of the picture settings are reported by others |
 

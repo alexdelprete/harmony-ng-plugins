@@ -5,13 +5,13 @@ part: commands, sound, state or finding; all without it"""
 import http.server, json, os, subprocess, sys, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, '..', 'scripts'), os.path.join(HERE, '..', 'samsung-tv')]
-from fake_tv import FakeHub, Remote, wait_for  # noqa: E402
+from fake_tv import FakeHub, hub_event, Remote, wait_for  # noqa: E402
 from fake_upnp import FakeUpnp  # noqa: E402
 from fake_wam import FakeWam  # noqa: E402
 from fake_ws import Plugin, check, failures  # noqa: E402
 
 BIN, WORK = sys.argv[1], sys.argv[2]
-PART = sys.argv[3] if len(sys.argv) > 3 else ''
+PART = sys.argv[3] if len(sys.argv) > 3 else os.environ.get('PART', '')
 HOST = '127.0.0.1'
 DOWN = os.path.join(WORK, 'no-network')     # samsung-tv/test_net.h
 os.environ['TEST_NET_DOWN'] = DOWN
@@ -513,10 +513,47 @@ def finding():
     stop()
 
 
+def switched(power, tv='3', linked=('1',)):
+    """The Hub tells that the linked TV went on or off"""
+    hub_event(p, 'device_state', type='device_state', seq=91, ts=1764770004,
+              devices=[{'device': tv, 'linkedTo': list(linked), 'source': 'plugin', 'available': True, 'power': power, 'commands': {'PowerOn': {}}, 'age': 0}])
+
+
+def events():
+    bar = FakeWam()
+    start('e', [device('1')])
+    check('on', now(power='on', input='InputTV'))
+    t = time.time()
+    # its port is closed in standby. After some tries it is looked for only every 30 s
+    bar.stop()
+    check('off', now(power='off', wait=8))
+    time.sleep(9)
+    bar.start()
+    time.sleep(1.5)
+    switched('on')
+    at = time.time()
+    check('the linked TV went on: found (%.1f s)' % (time.time() - at), now(power='on', volume=0.09, wait=2.5))
+    # an infrared command that the soundbar missed
+    time.sleep(2)
+    n, at = len(hub.reports), time.time()
+    hub_event(p, 'command_sent', device='1', command='PowerOff', transport='ir', action='tap', power='off')
+    time.sleep(4)
+    got = [round(x - at, 1) for x, _ in hub.reports[n:]]
+    check('PowerOff that did nothing: "on" once more, after 2 to 3 s %s' % got, len(got) == 1 and 2 <= got[0] <= 3.2)
+    n = len(hub.reports)
+    hub_event(p, 'command_sent', device='1', command='Hdmi1', transport='ir', action='tap', input='InputHDMI1')
+    time.sleep(0.4)
+    bar.function = 'hdmi1'      # and its event got lost
+    check('an input command by infrared', now(input='InputHDMI1', wait=2.5))
+    check('it only reads', not bar.sets(t))
+    bar.stop()
+    stop()
+
+
 p = None
 try:
-    for name, part in (('commands', commands), ('sound', sound), ('state', state), ('finding', finding)):
-        if PART in ('', name):
+    for name, part in (('commands', commands), ('sound', sound), ('state', state), ('finding', finding), ('events', events)):
+        if PART == name or (not PART and part != events):  # events: built with the real times
             part()
 finally:
     if p and p.proc.poll() is None:

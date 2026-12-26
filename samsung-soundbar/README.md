@@ -135,6 +135,17 @@ something plays.
   that lost its Wi-Fi looks the same.
 - Only a device whose state comes from the plugin is followed.
 
+### With a linked TV
+
+A TV often switches its soundbar on and off over HDMI. Link the two devices in the Hub (**Linked devices**),
+and the plugin reads the soundbar every second, for up to 15 s, when the TV goes on or off or gets a power
+command. It only reads, and never switches the soundbar because of the TV. After an infrared power or input
+command for the soundbar itself it does the same, and reports the state once more after 2.5 s when nothing
+changed.
+
+This needs a Hub with the `plugin_events` capability. On older firmware the plugin works too, and sees such a
+change with its usual reads.
+
 ## What is tested
 
 | | |

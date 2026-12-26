@@ -278,4 +278,11 @@ class Remote:
                 return True if r['ok'] else r.get('reason')
 
 
-__all__ = ['FakeTv', 'FakeHub', 'Remote', 'RpcError', 'wait_for', 'HOST', 'NO_METHOD', 'NOT_SUPPORTED', 'FAILED', 'REFUSED']
+def hub_event(plugin, name, **data):
+    """An event of the Hub, as harmony-ng/docs/PLUGINS.md has it"""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.sendto(json.dumps({'event': name, 'data': data}).encode(), plugin.sock)
+    s.close()
+
+
+__all__ = ['hub_event', 'FakeTv', 'FakeHub', 'Remote', 'RpcError', 'wait_for', 'HOST', 'NO_METHOD', 'NOT_SUPPORTED', 'FAILED', 'REFUSED']

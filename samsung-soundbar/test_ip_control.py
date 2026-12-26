@@ -4,7 +4,7 @@ Usage: test_ip_control.py <binary> <work dir>. Built with short times, see scrip
 import http.server, json, os, stat, sys, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, '..', 'scripts'), os.path.join(HERE, '..', 'samsung-tv')]
-from fake_tv import FakeHub, Remote, RpcError, wait_for  # noqa: E402
+from fake_tv import FakeHub, hub_event, Remote, RpcError, wait_for  # noqa: E402
 from fake_ipc import FakeIpc  # noqa: E402
 from fake_upnp import FakeUpnp  # noqa: E402
 from fake_wam import FakeWam  # noqa: E402
@@ -434,11 +434,59 @@ def finding():
     stop()
 
 
+def events():
+    page = Page()
+    start('e', dev)
+    check('on', now(power='on', input='InputTV', wait=8))
+    ev = lambda **d: hub_event(p, 'command_sent', transport='ir', action='tap', **d)
+    tv = lambda power, **d: hub_event(p, 'device_state', type='device_state', seq=1, ts=1, devices=[dict({'device': '3', 'linkedTo': ['1'], 'available': True, 'power': power}, **d)])
+    t = time.time()
+    tv('on')
+    time.sleep(0.5)
+    bar.power = False
+    tv('off')
+    check('the linked TV went off: the soundbar too', now(power='off', wait=2))
+    time.sleep(1.5)
+    at = time.time()
+    time.sleep(2)
+    check('that ends it: no more requests', not bar.ipc.methods(at))
+    bar.power, bar.volume = True, 22
+    tv('off', input='HDMI 1')
+    time.sleep(1.5)
+    check('another change of the TV: nothing is read', not bar.ipc.methods(at))
+    tv('on', linkedTo=['11', '4'])
+    ev(device='3', command='PowerOn', power='on', linkedTo=['11'])
+    ev(device='9', command='PowerOn', power='on')
+    time.sleep(1.5)
+    check('devices that are not linked: nothing', not bar.ipc.methods(at))
+    ev(device='3', command='PowerOn', power='on', linkedTo=['1'])
+    check('infrared to the linked TV: read', now(power='on', volume=0.22, wait=2))
+    time.sleep(1)
+    n, at = len(hub.reports), time.time()
+    ev(device='1', command='PowerOff', power='off')
+    time.sleep(3.6)
+    got = [round(x - at, 1) for x, _ in hub.reports[n:]]
+    check('PowerOff that did nothing: "on" once more, after 2 to 3 s %s' % got, len(got) == 1 and 2 <= got[0] <= 3.2)
+    bar.volume = 23
+    ev(device='1', command='VolumeUp')
+    check('volume by infrared', now(volume=0.23, wait=2))
+    check('it only reads', not bar.ipc.sets(t))
+    n = hub.asked
+    hub_event(p, 'config_changed', type='config_changed', files=['settings'])
+    time.sleep(0.5)
+    check('another file changed: the devices are not read', hub.asked == n)
+    hub.devices[:] = []
+    hub_event(p, 'config_changed', type='config_changed', files=['settings', 'devices'])
+    check('the devices changed: read', wait_for(lambda: hub.asked == n + 1 and hub.reports[-1][1] == {}, 2))
+    page.stop()
+    stop()
+
+
 p = None
-PART = sys.argv[3] if len(sys.argv) > 3 else ''
+PART = sys.argv[3] if len(sys.argv) > 3 else os.environ.get('PART', '')
 try:
-    for name, part in (('commands', commands), ('state', state), ('finding', finding), ('firmware', firmware)):
-        if PART in ('', name):
+    for name, part in (('commands', commands), ('state', state), ('finding', finding), ('firmware', firmware), ('events', events)):
+        if PART == name or (not PART and part != events):  # events: built with the real times
             part()
 finally:
     if p and p.proc.poll() is None:

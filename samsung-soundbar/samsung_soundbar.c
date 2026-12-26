@@ -7,6 +7,7 @@
 #define ID "samsung-soundbar"
 #define PRIVATE_LOG
 #define HUB_INPUTS input_command
+#include "events.h"
 #include "hub_devices.h"
 #include "lookup.h"
 #include "net_up.h"
@@ -31,6 +32,12 @@
 #endif
 #ifndef RETRY_MS
 #define RETRY_MS 1000       /* a lost event connection: again after 1, 2, 5, 10, then every 30 times this */
+#endif
+#ifndef LOOK_MS
+#define LOOK_MS 1000        /* after an event of the Hub: read this often, */
+#define LOOK_FOR_MS 15000   /* for so long, */
+#define LOOK_INPUT_MS 4500  /* after an input command, */
+#define STILL_MS 2500       /* and an unchanged state is reported once then */
 #endif
 #ifndef HEARTBEAT_MS
 #define HEARTBEAT_MS 5000   /* a step that checks the state waits for a report made after its command */
@@ -274,6 +281,39 @@ static void events_step(bar_t *b, short revents, uint64_t now) {
     if (b->ev_tries < 4) b->ev_tries++;
 }
 
+static int is_on(const bar_t *b) {
+    return b->away || strcmp(b->cur[F_POWER], "0") == 0 ? 0 : strcmp(b->cur[F_POWER], "1") == 0 ? 1 : -1;
+}
+
+/* A new event begins it again */
+static void look(bar_t *b, int for_ms) {
+    uint64_t now = plg_mono_ms();
+    if (!b->look_until) b->look_was = is_on(b);
+    if (b->look_until < now + (uint64_t)for_ms) b->look_until = now + (uint64_t)for_ms;
+    b->look_next = now;
+    b->ev_tries = 0;
+}
+
+static int look_step(bar_t *b, uint64_t now) {
+    int changed = is_on(b) != b->look_was;
+    if (changed || now >= b->look_until) {
+        b->look_until = 0;
+        if (changed && is_on(b)) b->want |= READ_STATE;
+        return changed;
+    }
+    b->look_next = now + LOOK_MS;
+    if (!b->wam && !b->ipc && !b->upnp.port) {
+        if (now + FIND_AGAIN_MS >= b->detect_at + REST_MS) detect_start(b);
+        return b->detect != 0;
+    }
+    if (b->wam && b->ev.stage != WAM_OPEN) { /* it is read when this connection opens */
+        if (b->ev.stage == WAM_IDLE) b->ev_at = now;
+        return 0;
+    }
+    b->want |= b->wam || b->ipc ? BIT(F_POWER) | BIT(F_INPUT) : BIT(F_VOLUME) | BIT(F_MUTE);
+    return 1;
+}
+
 /* The next request of this soundbar. 1: try once more now */
 static int bar_go(bar_t *b, uint64_t now) {
     if (b->asking == FOR_READ && b->way == W_UPNP && b->fn == F_VERSION && b->njobs) { /* a command does not wait for a page */
@@ -295,6 +335,7 @@ static int bar_go(bar_t *b, uint64_t now) {
     }
     if (b->detect) return detect_run(b);
     if (b->wake_until) return wake_step(b, now);
+    if (b->dev && b->look_until && now >= b->look_next) return look_step(b, now);
     if (!b->dev || now < b->read_at) return 0;
     if (!b->wam && !b->ipc && !b->upnp.port) {
         if (now >= b->detect_at) detect_start(b);
@@ -317,7 +358,8 @@ static uint64_t bar_due(const bar_t *b) {
     if (token_wait(b)) return b->token_at;
     if (b->njobs || b->detect || b->want) return at;
     if (b->wake_until) return b->wake_next < b->wake_until ? b->wake_next : b->wake_until;
-    return b->dev ? b->read_at : at;
+    if (!b->dev) return at;
+    return b->look_until && b->look_next < b->read_at ? b->look_next : b->read_at;
 }
 
 typedef struct {
@@ -373,6 +415,7 @@ static uint64_t report_at(void) {
     for (size_t i = 0; i < sizeof(s_bars) / sizeof(s_bars[0]); i++) {
         const bar_t *b = &s_bars[i];
         if (b->dev && b->njobs && (b->jobs[0].fn == F_POWER || b->jobs[0].fn == F_INPUT)) return UINT64_MAX;
+        if (b->dev && b->still_at && !s_dirty) at = b->still_at;
     }
     return s_reported && at < s_reported + REPORT_GAP_MS ? s_reported + REPORT_GAP_MS : at;
 }
@@ -406,6 +449,7 @@ static void report(int fd) {
     hub_state_send(fd, ID);
     s_dirty = errno != 0; /* again after REPORT_GAP_MS */
     s_reported = plg_mono_ms();
+    for (size_t i = 0; i < sizeof(s_bars) / sizeof(s_bars[0]); i++) if (s_bars[i].still_at <= s_reported) s_bars[i].still_at = 0;
 }
 
 /* ---- Find and check ---- */
@@ -576,7 +620,53 @@ static void find_step(const short *revents, short desc) {
 
 /* ---- main ---- */
 
+/* A linked TV went on or off. Its other changes come as the same event. */
+static int tv_switched(const char *id, const char *power) {
+    static struct { char id[64], power[8]; } tv[8];
+    static size_t next;
+    size_t i = 0, n = sizeof(tv) / sizeof(tv[0]);
+    if (strcmp(power, "on") != 0 && strcmp(power, "off") != 0) return 0;
+    while (i < n && strcmp(tv[i].id, id) != 0) i++;
+    if (i < n && strcmp(tv[i].power, power) == 0) return 0;
+    if (i == n) i = next++ % n;
+    snprintf(tv[i].id, sizeof(tv[i].id), "%s", id);
+    snprintf(tv[i].power, sizeof(tv[i].power), "%s", power);
+    return 1;
+}
+
+/* What happened on the Hub without this plugin. Only reads follow, never a command. */
+static void on_event(const char *name, const char *buf) {
+    char id[64], cmd[64], power[8], input[64];
+    if (strcmp(name, "config_changed") == 0 && plg_json_has(buf, "files", "devices")) s_inv.next = plg_mono_ms();
+    int state = strcmp(name, "device_state") == 0;
+    if (!state && strcmp(name, "command_sent") != 0) return;
+    plg_json_str(buf, "device", id, sizeof(id));
+    plg_json_str(buf, "power", power, sizeof(power));
+    if (state) {
+        int linked = 0;
+        for (int i = 0; i < s_ndev; i++) linked |= plg_json_has(buf, "linkedTo", s_dev[i].id);
+        if (!linked || !tv_switched(id, power)) return;
+    }
+    plg_json_str(buf, "command", cmd, sizeof(cmd));
+    plg_json_str(buf, "input", input, sizeof(input));
+    for (int i = 0; i < s_ndev; i++) {
+        bar_t *b = bar_of(s_dev[i].host);
+        int own = !state && strcmp(id, s_dev[i].id) == 0;
+        if (!own && !plg_json_has(buf, "linkedTo", s_dev[i].id)) continue;
+        if (power[0]) look(b, LOOK_FOR_MS); /* the TV switches its soundbar over HDMI */
+        if (!own) continue;
+        if (input[0]) look(b, LOOK_INPUT_MS);
+        if (power[0] || input[0]) b->still_at = plg_mono_ms() + STILL_MS;
+        if (!b->wam && (plg_prefix(cmd, "Vol") || plg_prefix(cmd, "Mute"))) b->read_at = plg_mono_ms() + READ_SOON_MS;
+    }
+}
+
 static void handle(const char *buf) {
+    char event[32];
+    if (plg_event(buf, event, sizeof(event))) { /* first: an event is never a command */
+        on_event(event, buf);
+        return;
+    }
     plg_msg_t m;
     plg_parse(buf, &m);
     if (plg_streq(m.action, "start_pair")) {

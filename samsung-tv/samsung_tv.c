@@ -6,6 +6,7 @@
  * remote control cannot do (control.h). One poll() loop, no threads. Remote control protocol as in samsungtvws (MIT). */
 #define PRIVATE_LOG
 #define HUB_INPUTS input_command /* the device's inputs, for the state report */
+#include "events.h"
 #include "hub_devices.h"
 #include "lookup.h"
 #include "net_up.h"
@@ -349,6 +350,9 @@ static int send_text(const char *host, int port, const char *text) {
 /* The TVs of the Hub's devices with "stateSource": "plugin" are asked for their PowerState, and any
  * TV when a power command needs it. Nothing here waits: every step is one turn of main()'s poll(). */
 #define MAX_DEVS 8
+#ifndef STILL_MS
+#define STILL_MS 2500 /* after a power or input command that went another way: an unchanged state is reported once then */
+#endif
 #ifndef POLL_MS
 #define POLL_MS 2000        /* a TV that answers is asked this often, */
 #define POLL_SILENT_MS 5000 /* one that gave no PowerState POLL_MISSES times this often, */
@@ -388,6 +392,7 @@ typedef struct {
     int last, count; /* how the last polls ended, and how many in a row did */
     uint64_t fast_until;
     uint64_t hold_until; /* no report before this: what is known is older than a power command */
+    uint64_t still_at;   /* an event of the Hub: the state is reported then also when it stayed the same */
     int want;            /* PW_ON, PW_OFF: where that command leads; PW_UNKNOWN: a toggle */
     int dev;             /* a device of the Hub reports it; else it is here for a command only */
     int cmd;             /* PW_ON, PW_OFF: a power command waits for this poll (control.h) */
@@ -437,6 +442,12 @@ static void look_now(watch_t *t, int want) {
     t->due = now;
     t->fast_until = now + FAST_FOR_MS;
     t->hold_until = now + HOLD_REPORT_MS;
+}
+
+/* A poll now that holds no report */
+static void look_soon(watch_t *t) {
+    watch_close(t);
+    t->due = plg_mono_ms();
 }
 
 static void power_sent(const char *host, int want) {
@@ -680,6 +691,7 @@ static uint64_t report_at(void) {
         /* a TV that was on misses polls: it may be off, so "on" is not said again */
         if (!s_dirty && t->power == PW_ON && t->last > A_STANDBY) at = s_reported + 3 * HEARTBEAT_MS;
     }
+    for (int i = 0; i < MAX_WATCH; i++) if (s_watch[i].dev && s_watch[i].still_at && !s_dirty) at = s_watch[i].still_at;
     for (int i = 0; i < MAX_WATCH; i++) if (s_watch[i].dev && at < s_watch[i].hold_until) at = s_watch[i].hold_until;
     return s_reported && at < s_reported + REPORT_GAP_MS ? s_reported + REPORT_GAP_MS : at;
 }
@@ -699,6 +711,7 @@ static void report(int fd) {
     hub_state_send(fd, ID);
     s_dirty = errno != 0; /* again after REPORT_GAP_MS */
     s_reported = plg_mono_ms();
+    for (int i = 0; i < MAX_WATCH; i++) if (s_watch[i].still_at <= s_reported) s_watch[i].still_at = 0;
 }
 
 static void list_read(void) {
@@ -870,7 +883,38 @@ static void pair_start(const char *host, int port, long timeout_s) {
     else s_pair.asked = 1;
 }
 
+/* What happened on the Hub without this plugin. Only reads follow, never a command. */
+static void on_event(const char *name, const char *buf) {
+    char id[64], cmd[64], power[8], input[64], action[12];
+    if (strcmp(name, "config_changed") == 0 && plg_json_has(buf, "files", "devices")) s_inv.next = plg_mono_ms();
+    if (strcmp(name, "command_sent") != 0) return;
+    plg_json_str(buf, "device", id, sizeof(id));
+    plg_json_str(buf, "command", cmd, sizeof(cmd));
+    plg_json_str(buf, "power", power, sizeof(power));
+    plg_json_str(buf, "input", input, sizeof(input));
+    plg_json_str(buf, "action", action, sizeof(action));
+    for (int i = 0; i < s_ndev; i++) {
+        const char *host = s_dev[i].host;
+        watch_t *t = watch_of(host);
+        int own = strcmp(id, s_dev[i].id) == 0;
+        if (!t || (!own && !plg_json_has(buf, "linkedTo", s_dev[i].id))) continue;
+        if (power[0]) { /* of a linked device too: a soundbar can switch its TV on */
+            if (!t->cmd && !t->hold_until) look_soon(t);
+            t->fast_until = plg_mono_ms() + FAST_FOR_MS;
+        }
+        if (!own) continue;
+        if (power[0] || input[0]) t->still_at = plg_mono_ms() + STILL_MS;
+        /* the old input stays known until the TV names another one: it can miss an infrared command */
+        if (input[0] || plg_prefix(cmd, "Vol") || plg_prefix(cmd, "Mute") || (strcmp(action, "release") != 0 && input_value(cmd))) state_changed(host, 0);
+    }
+}
+
 static void handle(const char *buf) {
+    char event[32];
+    if (plg_event(buf, event, sizeof(event))) { /* first: an event is never a command */
+        on_event(event, buf);
+        return;
+    }
     plg_msg_t m;
     plg_parse(buf, &m);
     take_hub_name(buf);
@@ -1014,8 +1058,13 @@ static struct { char host[64], buf[4096]; } s_wait[6];
 static int s_nwait;
 
 static void take(const char *buf) {
+    char event[32];
     plg_msg_t m;
     int wait = 0;
+    if (plg_event(buf, event, sizeof(event))) {
+        handle(buf);
+        return;
+    }
     plg_parse(buf, &m);
     if (m.host[0]) {
         if (plg_streq(m.action, "start_pair")) name_of(m.host)->fresh = 1; /* the user checks the address */
