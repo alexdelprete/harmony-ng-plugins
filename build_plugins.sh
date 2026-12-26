@@ -228,7 +228,7 @@ build_c xbox xbox.c xbox "$BEARSSL_LINK"
 # The template and events.h: only compiled, so that they build for every platform
 $CC $CFLAGS -Werror -I"$PLUGINS_ROOT/common" "$PLUGINS_ROOT/template/my_plugin.c" -o "$PLUGINS_ROOT/build/$PLATFORM/my_plugin"
 # samsung-soundbar has no manifest yet, so it is not packaged or released
-$CC $CFLAGS -Werror -I"$PLUGINS_ROOT/common" "$PLUGINS_ROOT/samsung-soundbar/samsung_soundbar.c" -o "$PLUGINS_ROOT/build/$PLATFORM/samsung_soundbar"
+$CC $CFLAGS -Werror -I"$PLUGINS_ROOT/common" "$PLUGINS_ROOT/samsung-soundbar/samsung_soundbar.c" -o "$PLUGINS_ROOT/build/$PLATFORM/samsung_soundbar" $BEARSSL_LINK
 
 # Plugins for some platforms only: their manifest's "platforms" lists them (none: every platform)
 for_platform() {

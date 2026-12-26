@@ -134,7 +134,7 @@ def commands():
     check('sound mode that can only be read: said (%.1f s)' % send.took, says(r, 'only by infrared') and send.took < 4.8)
     send('SoundGame')
     t = time.time()
-    check('after two values: not tried again', says(send('SoundStandard'), 'only by infrared') and send.took < 0.2 and bar.methods(t) == [] and 'wam.sound n' in caps())
+    check('after two values: not tried again', says(send('SoundStandard'), 'only by infrared') and send.took < 0.2 and bar.methods(t) == [] and 'wam.sound rx' in caps())
     check('EQPop, by the number in its list', send('EQPop') is True and bar.preset == 1)
     check('eq:jazz', send('eq:jazz') is True and bar.preset == 2)
     check('EQClassic: not in the list', says(send('EQClassic'), 'no such preset', 'NONE'))

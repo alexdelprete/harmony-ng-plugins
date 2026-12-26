@@ -15,6 +15,7 @@
 #ifndef HNG_SAMSUNG_IPC_H
 #define HNG_SAMSUNG_IPC_H
 
+#include <ctype.h>
 #include "plugin.h"
 #include "tls.h"
 
@@ -369,4 +370,59 @@ PLG_FN void ipc_text(char *s) {
     }
     *out = '\0';
 }
+
+/* ---- Commands the user writes ---- */
+
+/* "name":value for params: a whole number and true/false as such, anything else as text. 0 when it is too long. */
+PLG_FN int ipc_param(char *out, size_t sz, const char *name, const char *value) {
+    char esc[160], *end;
+    strtol(value, &end, 10);
+    plg_json_escape(value, esc, sizeof(esc));
+    const char *digits = value + (value[0] == '-');
+    int number = isdigit((unsigned char)digits[0]) && !*end && (digits[0] != '0' || !digits[1]);
+    int bare = number || !strcmp(value, "true") || !strcmp(value, "false");
+    int n = snprintf(out, sz, bare ? "\"%s\":%s" : "\"%s\":\"%s\"", name, esc);
+    return n > 0 && (size_t)n < sz ? n : 0;
+}
+
+PLG_FN int ipc_word(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) if (!isalnum((unsigned char)s[i])) return 0;
+    return n > 0 && n < 48;
+}
+
+/* "<method> <name>=<value> ...": a value may have spaces, it ends before the next <name>=. params:
+ * at least 1 byte. 0 when it is wrong. */
+PLG_FN int ipc_command(const char *s, char *method, size_t method_sz, char *params, size_t params_sz) {
+    size_t n = strcspn(s, " "), used = 0;
+    params[0] = '\0';
+    if (!ipc_word(s, n)) return 0;
+    snprintf(method, method_sz, "%.*s", (int)n, s);
+    for (s += n; *s == ' ';) {
+        while (*s == ' ') s++;
+        if (!*s) break;
+        char name[48], value[128];
+        n = strcspn(s, "=");
+        if (s[n] != '=' || !ipc_word(s, n)) return 0;
+        snprintf(name, sizeof(name), "%.*s", (int)n, s);
+        s += n + 1;
+        const char *end = s + strlen(s);
+        for (const char *p = strchr(s, ' '); p; p = strchr(p + 1, ' ')) {
+            size_t w = strcspn(p + 1, "= ");
+            if (p[1 + w] == '=' && ipc_word(p + 1, w)) {
+                end = p;
+                break;
+            }
+        }
+        if ((size_t)(end - s) >= sizeof(value)) return 0;
+        snprintf(value, sizeof(value), "%.*s", (int)(end - s), s);
+        if (used) params[used++] = ',';
+        int k = used < params_sz ? ipc_param(params + used, params_sz - used, name, value) : 0;
+        if (!k) return 0;
+        used += (size_t)k;
+        s = end;
+        if (used + 1 >= params_sz) return 0;
+    }
+    return 1;
+}
+
 #endif

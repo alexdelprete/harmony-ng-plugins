@@ -352,55 +352,12 @@ static void job_add(const job_t *j) {
     s_jobs[s_njobs++] = *j;
 }
 
-/* "name":value for params: a whole number and true/false as such, anything else as text */
-static int param(char *out, size_t sz, const char *name, const char *value) {
-    char esc[160], *end;
-    strtol(value, &end, 10);
-    plg_json_escape(value, esc, sizeof(esc));
-    const char *digits = value + (value[0] == '-');
-    int number = isdigit((unsigned char)digits[0]) && !*end && (digits[0] != '0' || !digits[1]);
-    int bare = number || !strcmp(value, "true") || !strcmp(value, "false");
-    int n = snprintf(out, sz, bare ? "\"%s\":%s" : "\"%s\":\"%s\"", name, esc);
-    return n > 0 && (size_t)n < sz ? n : 0;
-}
-
-static int word_ok(const char *s, size_t n) {
-    for (size_t i = 0; i < n; i++) if (!isalnum((unsigned char)s[i])) return 0;
-    return n > 0 && n < 48;
-}
-
-/* "<method> <name>=<value> ...": a value may have spaces, it ends before the next <name>=. 0 when it is wrong. */
+/* "<method> <name>=<value> ..." of the user's own. 0 when it is wrong. */
 static int parse_ip(const char *s, job_t *j) {
-    size_t n = strcspn(s, " "), used = 0;
-    if (!word_ok(s, n)) return 0;
-    snprintf(j->name, sizeof(j->name), "%.*s", (int)n, s);
+    if (!ipc_command(s, j->name, sizeof(j->name), j->params, sizeof(j->params))) return 0;
     j->method = -1;
     j->own = 1;
     for (int i = 0; i < M_COUNT; i++) if (strcmp(s_method[i], j->name) == 0) j->method = i;
-    for (s += n; *s == ' ';) {
-        while (*s == ' ') s++;
-        if (!*s) break;
-        char name[48], value[128];
-        n = strcspn(s, "=");
-        if (s[n] != '=' || !word_ok(s, n)) return 0;
-        snprintf(name, sizeof(name), "%.*s", (int)n, s);
-        s += n + 1;
-        const char *end = s + strlen(s);
-        for (const char *p = strchr(s, ' '); p; p = strchr(p + 1, ' ')) {
-            size_t w = strcspn(p + 1, "= ");
-            if (p[1 + w] == '=' && word_ok(p + 1, w)) {
-                end = p;
-                break;
-            }
-        }
-        if ((size_t)(end - s) >= sizeof(value)) return 0;
-        snprintf(value, sizeof(value), "%.*s", (int)(end - s), s);
-        if (used) j->params[used++] = ',';
-        int k = used < sizeof(j->params) ? param(j->params + used, sizeof(j->params) - used - 1, name, value) : 0;
-        if (!k) return 0;
-        used += (size_t)k;
-        s = end;
-    }
     return 1;
 }
 
@@ -424,7 +381,7 @@ static int control_command(const plg_msg_t *m, int port) {
         j.method = a->method;
         snprintf(j.what, sizeof(j.what), "%s", value);
         snprintf(j.key, sizeof(j.key), "%s", a->key ? a->key : "");
-        if (!value[0] || !param(j.params, sizeof(j.params), a->name, value)) j.method = -2;
+        if (!value[0] || !ipc_param(j.params, sizeof(j.params), a->name, value)) j.method = -2;
     }
     for (int i = 0; s_levels[i].cmd; i++) {
         if (!plg_streq(s_levels[i].cmd, cmd)) continue;

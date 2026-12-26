@@ -4,7 +4,10 @@ FakeIpc(port, work, on_call=...) answers in threads. on_call(method, params) giv
 dict), or raises RpcError(code) for an error of the device. The token is checked here:
 .tokens holds the valid ones. Every request is kept in .calls as (time, method, params).
 How it behaves (change it at any time):
-  allow     'yes': createAccessToken gives a token at once; 'wait': after allow_now(); 'no': refused
+  allow     'yes': createAccessToken gives a token at once; 'wait': after allow_now(); 'no': refused;
+            'off': HTTP 400, as a soundbar with IP control switched off
+  gap       so many seconds have to be between two requests for a token, else the connection is closed
+  one       True: a new token makes the older ones invalid
   bad_token 'top' (-32700 beside "jsonrpc"), 'code' (-32010) or 'http' (HTTP 400 without a body)
   keep      False: the connection is closed after each answer, as a 2019 TV does
   hang      True: requests get no answer
@@ -23,6 +26,7 @@ class FakeIpc:
         self.port, self.host, self.work, self.on_call = port, host, work, on_call or (lambda m, p: {})
         self.token, self.tokens = token, set()
         self.allow, self.bad_token, self.keep, self.hang, self.drop, self.delay = 'yes', 'top', False, False, 0, 0
+        self.gap, self.one, self.asked = 0, False, 0
         self.calls, self.conns, self.together, self.most = [], 0, 0, 0
         self.lock, self.allowed, self.srv, self.open = threading.Lock(), threading.Event(), None, []
         self.start(cert)
@@ -129,12 +133,20 @@ class FakeIpc:
         time.sleep(self.delay)
         a, status = {'jsonrpc': '2.0', 'id': q['id']}, '200 OK'
         if q['method'] == 'createAccessToken':
+            early, self.asked = time.time() - self.asked < self.gap, time.time()
+            if early:
+                return False
             if self.allow == 'wait':
                 self.allowed.wait(60)
                 self.allowed.clear()
-            if self.allow == 'no':
+            if self.allow == 'off':
+                a, status = None, '400 Bad Request'
+            elif self.allow == 'no':
                 a['error'] = {'code': -32002, 'message': 'Refused'}
             else:
+                if self.one:
+                    self.tokens.clear()
+                    self.token = 'IPC-TOKEN-%d' % len(self.calls)
                 self.tokens.add(self.token)
                 a['result'] = {'AccessToken': self.token}
         elif token not in self.tokens:

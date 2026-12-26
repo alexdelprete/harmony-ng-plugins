@@ -1,15 +1,16 @@
 /* Samsung soundbars on the local network, without a cloud: power, volume, inputs and sound over the HTTP
- * API of older models ("WAM", with live events), and volume and mute over UPnP. One poll() loop, no
- * threads: nothing here waits for a soundbar, except for the look at the device when the user searches.
+ * API of older models ("WAM", with live events) or over IP Control of newer ones, and volume and mute over
+ * UPnP. One poll() loop, no threads: nothing here waits for a soundbar.
  *
- * bar.h: what is known of each soundbar, and one request to it. jobs.h: the commands. wam.h: the
- * connection. This file: finding out what a soundbar has, its events and state, the search, main(). */
+ * bar.h: what is known of each soundbar, and one request to it. ipc.h: IP Control. jobs.h: the commands.
+ * wam.h: the connection of the older ones. This file: finding out what a soundbar has, its events and state, the search, main(). */
 #define ID "samsung-soundbar"
 #define PRIVATE_LOG
 #define HUB_INPUTS input_command
 #include "hub_devices.h"
 #include "lookup.h"
 #include "net_up.h"
+#include "samsung_ipc.h"
 #include "upnp_volume.h"
 #include "wol.h"
 #include "wam.h"
@@ -19,6 +20,11 @@
 #endif
 #ifndef READ_UPNP_MS
 #define READ_UPNP_MS 10000  /* without */
+#endif
+#ifndef READ_IPC_MS
+#define READ_IPC_MS 5000    /* over IP Control, */
+#define READ_SLOW_MS 15000  /* when a request takes longer than 300 ms, */
+#define READ_OFF_MS 30000   /* and while it is off */
 #endif
 #ifndef READ_SOON_MS
 #define READ_SOON_MS 1000   /* after a command, without events */
@@ -39,22 +45,24 @@
 #endif
 
 #include "bar.h"
+#include "ipc.h"
 #include "jobs.h"
 
 /* ---- What does it have? ---- */
 
-/* b->detect: 1, 2 WAM on its two ports, 3 UPnP, 4 reading each function once (b->want) */
+/* b->detect: WAM on its two ports, the information page (a TV must not get a question on its screen), IP
+ * Control, UPnP, then each function is read once (b->want) */
 static const int s_wam_port[] = {56001, 55001};
 
 static void detect_end(bar_t *b) {
-    b->detect = 0;
+    b->detect = b->user_check = 0;
     b->detect_at = plg_mono_ms() + FIND_AGAIN_MS;
     if (!b->found) {
-        printf("[-] " ID ": %s: no answer\n", bar_name(b));
+        printf("[-] " ID ": %s: %s\n", bar_name(b), b->tv ? "this is a TV" : "no answer");
         return;
     }
-    printf("[*] " ID ": %s found%s%s%s\n", bar_name(b), b->wam ? ", WAM" : "", b->upnp.port ? ", UPnP" : "",
-           b->wam ? "" : ": only volume and mute");
+    printf("[*] " ID ": %s found%s%s%s%s\n", bar_name(b), b->wam ? ", WAM" : "", b->ipc ? ", IP Control" : "",
+           b->upnp.port ? ", UPnP" : "", b->wam || b->ipc ? "" : ": only volume and mute");
     caps_save(b);
     b->read_at = plg_mono_ms();
 }
@@ -63,57 +71,91 @@ static void detect_start(bar_t *b) {
     if (b->asking && b->asking != FOR_JOB) { /* its answer would count for the first step */
         wam_close(&b->cmd);
         if (s_upnp_bar == b) upnp_stop(&s_upnp), s_upnp_bar = NULL;
+        if (s_ipc_bar == b) ipc_stop(&s_ipc), s_ipc_bar = NULL;
         b->asking = 0;
     }
-    b->detect = 1;
+    b->detect = D_WAM;
     b->want = 0;
-    b->found = 0;
+    b->found = b->tv = b->no_tv = 0;
+    b->no_keys = 0;
+}
+
+/* Find and check soon after another request for a token: not skipped, but a little later */
+static int token_wait(const bar_t *b) {
+    return b->detect == D_IPC && b->user_check && plg_mono_ms() < b->token_at;
 }
 
 static int detect_run(bar_t *b) {
-    if (b->detect <= 2) {
-        b->wam = s_wam_port[b->detect - 1];
+    if (b->detect <= D_WAM_2) {
+        b->wam = s_wam_port[b->detect - D_WAM];
         return ask(b, FOR_DETECT, W_WAM, F_POWER, NULL);
     }
-    if (b->detect == 3) {
-        if (upnp_busy(&s_upnp) || bar_ip(b) == 1) return 0;
-        if (bar_ip(b) != 0) {
-            detect_end(b);
-            return 1;
-        }
-        b->asking = FOR_DETECT;
-        b->way = W_UPNP;
-        upnp_find(&s_upnp, b->ip);
-        s_upnp_bar = b;
+    if (b->detect == D_IPC) {
+        if (ipc_busy(&s_ipc) || token_wait(b)) return 0;
+        b->ipc = IPC_PORT;
+        return ask(b, FOR_DETECT, W_IPC, F_POWER, NULL);
+    }
+    if (b->detect == D_READ) {
+        if (!b->want) detect_end(b);
+        return 0;
+    }
+    if (upnp_busy(&s_upnp) || bar_ip(b) == 1) return 0;
+    if (bar_ip(b) != 0) {
+        detect_end(b);
         return 1;
     }
-    if (!b->want) detect_end(b);
-    return 0;
+    b->asking = FOR_DETECT;
+    b->way = W_UPNP;
+    s_upnp_bar = b;
+    if (b->detect == D_UPNP) {
+        upnp_find(&s_upnp, b->ip);
+    } else {
+        s_upnp.ip = b->ip;
+        s_upnp.searched = 1; /* only this address */
+        upnp_describe(&s_upnp, 8001, "/api/v2/");
+    }
+    return 1;
+}
+
+static void detect_found(bar_t *b) {
+    if (!b->found) {
+        memset(b->can, 0, sizeof(b->can));
+        b->no[0] = b->tv_in[0] = b->has[0] = b->hasnt[0] = '\0';
+        b->silent = 0;
+        b->missed_fn = 0;
+    }
+    b->found = 1;
+    bar_there(b);
 }
 
 static void detect_answer(bar_t *b, int r) {
-    if (b->detect <= 2) {
+    switch (b->detect) {
+    case D_WAM: case D_WAM_2:
         if (r == A_OK || r == A_REFUSED) {
-            b->found = 1;
-            memset(b->can, 0, sizeof(b->can));
-            b->no[0] = b->tv_in[0] = b->has[0] = b->hasnt[0] = '\0';
-            b->silent = 0;
-            b->detect = 3;
+            detect_found(b);
+            b->detect = D_PAGE;
         } else {
             b->wam = 0;
             b->detect++;
         }
         return;
+    case D_PAGE:
+        b->detect = D_IPC;
+        if (!b->tv) return;
+        b->ipc = b->upnp.port = 0;
+        detect_end(b);
+        return;
+    case D_IPC:
+        if (r == A_GONE || r == A_TOKEN) b->ipc = 0;
+        else detect_found(b);
+        b->detect = D_UPNP;
+        return;
+    default:
+        if (r == A_OK) detect_found(b);
+        else b->upnp.port = 0;
+        b->detect = D_READ;
+        b->want = b->found ? READ_ALL : 0; /* those without a way fall out */
     }
-    if (r == A_OK) {
-        if (!b->found) memset(b->can, 0, sizeof(b->can));
-        b->found = b->seen = 1;
-        bar_there(b);
-    } else {
-        b->upnp.port = 0;
-    }
-    b->detect = 4;
-    b->want = b->wam ? READ_ALL : b->found ? BIT(F_VOLUME) | BIT(F_MUTE) : 0;
 }
 
 /* ---- State ---- */
@@ -122,30 +164,42 @@ static void detect_answer(bar_t *b, int r) {
 static void read_answer(bar_t *b, int r) {
     int f = b->fn;
     if (r == A_GONE) {
-        bar_missed(b, b->way == W_WAM && b->cmd.refused);
+        bar_missed(b, b->closed);
         b->want = 0;
         wam_close(&b->ev);
+        return;
+    }
+    if (r == A_TOKEN) { /* it is there, but does not say anything */
+        b->want = 0;
+        memset(b->cur, 0, sizeof(b->cur));
+        s_dirty = 1;
         return;
     }
     if (r == A_SILENT && just_on(b)) return; /* once more */
     /* a function it does not have gets no answer, a lost one neither: once more */
     if (r == A_SILENT || (b->way == W_WAM && r != A_OK && !b->sure)) {
         if (b->silent & BIT(f)) {
-            if (strcmp(b->cur[F_POWER], "1") == 0) caps_set(b, b->way, f, CAN_NOT);
-            b->want &= ~BIT(f);
+            if (strcmp(b->cur[F_POWER], "1") == 0) caps_set(b, b->way, f, CAN_NOT); /* and the next way is asked */
+            if (way_can(b, b->way, f, 0)) b->want &= ~BIT(f);
             if (f != F_POWER && b->cur[f][0]) b->cur[f][0] = '\0', s_dirty = 1;
         }
         b->silent |= BIT(f);
         return;
     }
-    b->want &= ~BIT(f);
     b->silent &= ~BIT(f);
-    caps_set(b, b->way, f, r == A_OK ? CAN_READ : CAN_NOT);
+    if (r == A_NONE || (r != A_OK && b->way == W_WAM)) {
+        caps_set(b, b->way, f, CAN_NOT); /* and the next way is asked */
+        if (way_can(b, b->way, f, 0)) b->want &= ~BIT(f);
+        return;
+    }
+    b->want &= ~BIT(f);
+    if (r == A_OK) caps_set(b, b->way, f, CAN_READ);
     if (f == F_MODEL && r == A_OK) snprintf(b->model, sizeof(b->model), "%s", b->cur[f]);
     if (f == F_VERSION && r == A_OK && strcmp(b->version, b->cur[f]) != 0) {
         int other = b->version[0] && !b->detect;
         snprintf(b->version, sizeof(b->version), "%s", b->cur[f]);
         if (other) detect_start(b); /* new firmware: it may have other functions */
+        else if (!b->detect) caps_save(b);
     }
 }
 
@@ -216,10 +270,17 @@ static void events_step(bar_t *b, short revents, uint64_t now) {
 
 /* The next request of this soundbar. 1: try once more now */
 static int bar_go(bar_t *b, uint64_t now) {
+    if (b->asking == FOR_READ && b->way == W_UPNP && b->fn == F_VERSION && b->njobs) { /* a command does not wait for a page */
+        upnp_stop(&s_upnp);
+        s_upnp_bar = NULL;
+        ask_end(b);
+    }
     if (b->asking) return 0;
     /* a command does not wait for the rest of a check once there is a way */
-    if (b->njobs && (!b->detect || (b->detect > 2 && b->wam) || b->detect > 3)) return job_run(b);
-    if (b->detect && b->detect < 4) return detect_run(b);
+    if (b->njobs && (!b->detect || (b->detect > D_WAM_2 && b->wam) || (b->detect > D_IPC && b->ipc) || b->detect == D_READ)) {
+        return now >= b->job_at ? job_run(b) : 0;
+    }
+    if (b->detect && b->detect < D_READ) return detect_run(b);
     if (b->want) {
         int f = __builtin_ctz(b->want), w = way_of(b, f, 0, 0);
         if (w >= 0) return ask(b, FOR_READ, w, f, NULL);
@@ -229,14 +290,15 @@ static int bar_go(bar_t *b, uint64_t now) {
     if (b->detect) return detect_run(b);
     if (b->wake_until) return wake_step(b, now);
     if (!b->dev || now < b->read_at) return 0;
-    if (!b->wam && !b->upnp.port) {
+    if (!b->wam && !b->ipc && !b->upnp.port) {
         if (now >= b->detect_at) detect_start(b);
         b->read_at = b->detect_at;
         return b->detect != 0;
     }
-    b->read_at = now + (b->wam ? READ_MS : READ_UPNP_MS);
-    if (!b->wam || b->ev.stage == WAM_OPEN) b->want |= b->wam ? READ_STATE : BIT(F_VOLUME) | BIT(F_MUTE);
-    if (b->wam && !b->cur[F_VERSION][0]) b->want |= BIT(F_VERSION);
+    b->read_at = now + (b->wam ? READ_MS : !b->ipc ? READ_UPNP_MS : b->away || strcmp(b->cur[F_POWER], "0") == 0 ? READ_OFF_MS :
+                        b->ipc_ms > 300 ? READ_SLOW_MS : READ_IPC_MS);
+    if (!b->wam || b->ev.stage == WAM_OPEN) b->want |= READ_STATE; /* those without a way fall out */
+    if (!b->cur[F_VERSION][0]) b->want |= BIT(F_VERSION); /* once, and again when it was away */
     return 1;
 }
 
@@ -245,6 +307,8 @@ static int bar_go(bar_t *b, uint64_t now) {
 static uint64_t bar_due(const bar_t *b) {
     uint64_t at = UINT64_MAX;
     if (b->asking) return at;
+    if (b->njobs && b->job_at > plg_mono_ms()) return b->job_at;
+    if (token_wait(b)) return b->token_at;
     if (b->njobs || b->detect || b->want) return at;
     if (b->wake_until) return b->wake_next < b->wake_until ? b->wake_next : b->wake_until;
     return b->dev ? b->read_at : at;
@@ -367,24 +431,17 @@ static void find_end(int ok, const char *msg) {
 }
 
 static void find_check(const char *host) {
-    static char body[4096];
-    char type[32], model[32];
     snprintf(s_find.host, sizeof(s_find.host), "%s", host);
     bar_t *b = bar_of(host);
-    if (plg_http(host, 8001, "GET", "/api/v2/", "", NULL, body, sizeof(body), 1500) == 200) {
-        plg_json_str(body, "type", type, sizeof(type));
-        plg_json_str(body, "modelName", model, sizeof(model));
-        if (plg_streq(type, "Samsung SmartTV") && !plg_prefix(model, "HW-")) {
-            find_end(0, "This is a TV. Use the Samsung Smart TV plugin");
-            return;
-        }
-        if (model[0]) snprintf(b->model, sizeof(b->model), "%s", model);
-    }
     s_find.stage = FIND_CHECK;
     b->misses = 0;
     b->name.fresh = 1;
     b->want = 0;
     detect_start(b);
+    b->user_check = 1; /* trusts a new key, and a silent information page */
+    b->ipc_off = 0;
+    b->token_rest = 0;
+    memset(b->tokens, 0, sizeof(b->tokens));
 }
 
 static void find_start(const char *host) {
@@ -417,30 +474,34 @@ static size_t inputs_text(const bar_t *b, char *out, size_t sz) {
 /* What the check found, for the user */
 static void find_result(bar_t *b) {
     char msg[400];
-    size_t n;
     static const struct { int fn; const char *name; } part[] = {{F_POWER, "power"}, {F_VOLUME, "volume"}, {F_INPUT, "inputs"}, {F_EQ, "equalizer"},
                                                                 {F_WOOFER, "woofer"}, {F_REAR, "rear speakers"}};
-    if (!b->found) {
-        find_end(0, "No soundbar at this address. Is it on, and on the same network?");
-        return;
-    }
-    if (strcmp(b->cur[F_POWER], "0") == 0) {
+    if (b->tv) {
+        find_end(0, no_way(b, F_POWER));
+    } else if (!b->found) {
+        find_end(0, b->ipc_off ? IPC_HINT ". Then check again" : "No soundbar at this address. Is it on, and on the same network?");
+    } else if (strcmp(b->cur[F_POWER], "0") == 0) {
         find_end(0, "Switch the soundbar on and check again");
-        return;
+    } else if (!b->wam && !b->ipc) {
+        find_end(1, b->ipc_off ? "Only volume and mute work now. " IPC_HINT ". Then check again" :
+                 "Only volume and mute work over the network. Use infrared for the rest. If this is a 2024 or later model, turn on IP control in the "
+                 "SmartThings app: soundbar, Settings, IP control. Then check again");
+    } else {
+        size_t n = (size_t)snprintf(msg, sizeof(msg), "%s: ", b->model[0] ? b->model : "Found");
+        for (size_t i = 0; i < sizeof(part) / sizeof(part[0]); i++) {
+            for (int w = 0; w < W_COUNT; w++) {
+                if (!(b->can[w][part[i].fn] & CAN_READ)) continue;
+                n += (size_t)snprintf(msg + n, sizeof(msg) - n, "%s", part[i].name);
+                if (part[i].fn == F_INPUT) n += inputs_text(b, msg + n, sizeof(msg) - n);
+                n += (size_t)snprintf(msg + n, sizeof(msg) - n, ", ");
+                break;
+            }
+        }
+        if (b->can[W_IPC][F_SOUND] & CAN_READ) n += (size_t)snprintf(msg + n, sizeof(msg) - n, "sound modes, ");
+        else if (b->can[W_WAM][F_SOUND] & CAN_READ) n += (size_t)snprintf(msg + n, sizeof(msg) - n, "sound mode (some models change it only by infrared), ");
+        snprintf(msg + n, sizeof(msg) - n, "%s", b->wam ? "live state" : "state every few seconds");
+        find_end(1, msg);
     }
-    if (!b->wam) {
-        find_end(1, "Only volume and mute work over the network. Use infrared for the rest");
-        return;
-    }
-    n = (size_t)snprintf(msg, sizeof(msg), "%s: ", b->model[0] ? b->model : "Found");
-    for (size_t i = 0; i < sizeof(part) / sizeof(part[0]); i++) {
-        if (!(b->can[W_WAM][part[i].fn] & CAN_READ)) continue;
-        n += (size_t)snprintf(msg + n, sizeof(msg) - n, "%s", part[i].name);
-        if (part[i].fn == F_INPUT) n += inputs_text(b, msg + n, sizeof(msg) - n);
-        n += (size_t)snprintf(msg + n, sizeof(msg) - n, ", ");
-    }
-    snprintf(msg + n, sizeof(msg) - n, "live state.%s", b->can[W_WAM][F_SOUND] & CAN_READ ? " The sound mode can be read. Some models change it only by infrared" : "");
-    find_end(1, msg);
 }
 
 static void find_step(const short *revents, short desc) {
@@ -522,7 +583,7 @@ static void handle(const char *buf) {
     }
     bar_t *b = bar_of(m.host);
     /* nothing was found there the last time: look again, but not for every press */
-    if (!b->wam && !b->upnp.port && !b->detect && plg_mono_ms() + FIND_AGAIN_MS >= b->detect_at + REST_MS) detect_start(b);
+    if (!b->wam && !b->ipc && !b->upnp.port && !b->detect && plg_mono_ms() + FIND_AGAIN_MS >= b->detect_at + REST_MS) detect_start(b);
     command(b, &m, buf);
 }
 
@@ -534,12 +595,13 @@ int main(int argc, char **argv) {
     s_sock = fd;
     upnp_init(&s_upnp);
     upnp_init(&s_desc);
+    ipc_init(&s_ipc);
     for (size_t i = 0; i < sizeof(s_bars) / sizeof(s_bars[0]); i++) s_bars[i].cmd.fd = s_bars[i].ev.fd = s_bars[i].slow.fd = -1;
     const char *hub = getenv("HARMONY_HUB_SOCKET"); /* older firmware takes no reports: nothing to follow */
     int reports = hub && hub[0];
     char buf[4096];
     static char msg[WAM_MSG];
-    enum { P_SOCK, P_INV, P_UPNP, P_DESC, P_SSDP, P_BARS = P_SSDP + 2, N_BARS = sizeof(s_bars) / sizeof(s_bars[0]), P_NAMES = P_BARS + 3 * N_BARS, P_COUNT = P_NAMES + N_BARS };
+    enum { P_SOCK, P_INV, P_UPNP, P_DESC, P_IPC, P_SSDP, P_BARS = P_SSDP + 2, N_BARS = sizeof(s_bars) / sizeof(s_bars[0]), P_NAMES = P_BARS + 3 * N_BARS, P_COUNT = P_NAMES + N_BARS };
     while (plg_running) {
         struct pollfd pfd[P_COUNT];
         uint64_t now = plg_mono_ms(), wake = now + 1000;
@@ -547,11 +609,13 @@ int main(int argc, char **argv) {
         pfd[P_INV] = (struct pollfd){.fd = s_inv.fd, .events = s_inv.sent ? POLLIN : POLLOUT};
         pfd[P_UPNP] = (struct pollfd){.fd = s_upnp.fd, .events = s_upnp.events};
         pfd[P_DESC] = (struct pollfd){.fd = s_desc.fd, .events = s_desc.events};
+        pfd[P_IPC] = (struct pollfd){.fd = s_ipc.fd, .events = s_ipc.events};
         for (int k = 0; k < 2; k++) pfd[P_SSDP + k] = (struct pollfd){.fd = s_find.fd[k], .events = POLLIN};
         if (reports && report_at() < wake) wake = report_at();
         if (reports && s_inv.fd < 0 && s_inv.next < wake) wake = s_inv.next;
         if (upnp_due(&s_upnp) < wake) wake = upnp_due(&s_upnp);
         if (upnp_due(&s_desc) < wake) wake = upnp_due(&s_desc);
+        if (ipc_due(&s_ipc) < wake) wake = ipc_due(&s_ipc);
         if (s_find.stage == FIND_SEARCH && s_find.until < wake) wake = s_find.until;
         for (int i = 0; i < N_BARS; i++) {
             const bar_t *b = &s_bars[i];
@@ -574,6 +638,12 @@ int main(int argc, char **argv) {
         if (s_upnp_bar && s_upnp.stage == UPNP_CONNECT) net_seen(s_upnp_bar, s_upnp.fd >= 0 && NET_UP(s_upnp.fd));
         int how = upnp_step(&s_upnp, pfd[P_UPNP].revents);
         if (how) upnp_done(how);
+        if (s_ipc_bar && s_ipc.stage == IPC_CONNECT) {
+            net_seen(s_ipc_bar, s_ipc.fd >= 0 && NET_UP(s_ipc.fd));
+            if (pfd[P_IPC].revents & (POLLERR | POLLHUP)) s_ipc_bar->closed = 1;
+        }
+        how = ipc_step(&s_ipc, pfd[P_IPC].revents);
+        if (how) ipc_done(how);
         for (int i = 0; i < N_BARS; i++) {
             bar_t *b = &s_bars[i];
             const struct pollfd *p = &pfd[P_BARS + 3 * i];
@@ -605,6 +675,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < N_BARS; i++) bar_close(&s_bars[i]), lookup_stop(&s_bars[i].name);
     if (s_inv.fd >= 0) close(s_inv.fd);
     upnp_stop(&s_desc);
+    ipc_stop(&s_ipc);
     close(fd);
     unlink(path);
     printf("[*] " ID ": stopped\n");
