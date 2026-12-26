@@ -5,11 +5,10 @@
  * Wake-on-LAN when the TV is off the network. On TVs that have it also IP Control, for what the
  * remote control cannot do (control.h). One poll() loop, no threads. Remote control protocol as in samsungtvws (MIT). */
 #define PRIVATE_LOG
-#include <net/if.h>
-#include <sys/ioctl.h>
 #define HUB_INPUTS input_command /* the device's inputs, for the state report */
 #include "hub_devices.h"
 #include "lookup.h"
+#include "net_up.h"
 #include "tls.h"
 #include "samsung_ipc.h"
 #include "upnp_volume.h"
@@ -416,27 +415,6 @@ static int s_ndev, s_nnew;
 static inv_t s_inv = {.fd = -1};
 static int s_dirty; /* there is something new to report */
 static uint64_t s_reported;
-
-/* The interface this socket goes out of has a link. Without this check a Hub that lost its Wi-Fi
- * would call every TV off. */
-PLG_FN int net_up(int fd) {
-    struct sockaddr_in me, a;
-    socklen_t len = sizeof(me);
-    struct ifreq ifr[16];
-    struct ifconf ic = {.ifc_len = sizeof(ifr), .ifc_req = ifr};
-    if (getsockname(fd, (struct sockaddr *)&me, &len) != 0 || ioctl(fd, SIOCGIFCONF, &ic) != 0)
-        return 1; /* cannot tell */
-    for (int i = 0; i < ic.ifc_len / (int)sizeof(ifr[0]); i++) {
-        memcpy(&a, &ifr[i].ifr_addr, sizeof(a));
-        if (a.sin_family != AF_INET || a.sin_addr.s_addr != me.sin_addr.s_addr) continue;
-        if (ioctl(fd, SIOCGIFFLAGS, &ifr[i]) != 0) return 1;
-        return (ifr[i].ifr_flags & IFF_UP) && (ifr[i].ifr_flags & IFF_RUNNING);
-    }
-    return 0;
-}
-#ifndef NET_UP
-#define NET_UP net_up /* a test puts its own here */
-#endif
 
 static void watch_close(watch_t *t) {
     if (t->stage == ST_IDLE) return;
