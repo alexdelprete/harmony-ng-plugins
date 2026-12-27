@@ -35,6 +35,7 @@ static const char s_never[] = "FactoryReset|SetAp|SetApManual|SetIpInfo|SetBuyer
     "SetDebugMode|SetUartOnOff|SetBtDut|SetShopMode|SetUrlPlayback|GetApPasswordInfo|GetApList";
 
 static int s_sock = -1; /* the plugin's socket: replies go out of it */
+static void key_done(int status);
 
 static void reply(const char *id, int ok, const char *why) {
     plg_msg_t m;
@@ -123,7 +124,7 @@ static job_t *job_add(bar_t *b, const char *id, int kind, int fn, const char *va
     j->kind = kind;
     j->fn = fn;
     j->since = plg_mono_ms();
-    if (b->njobs == 1) b->job_at = 0;
+    if (b->njobs == 1 || b->jobs[0].kind == K_SOUND) b->job_at = 0; /* that one lets others go first */
     return j;
 }
 
@@ -134,7 +135,6 @@ static const char *no_way(const bar_t *b, int fn) {
     if (b->tv) return "This is a TV. Use the Samsung Smart TV plugin";
     if (b->away || (!b->wam && !b->ipc && !b->upnp.port)) return b->ipc_off ? IPC_HINT : "The soundbar does not answer";
     if (!b->wam && !b->ipc) return b->ipc_off ? IPC_HINT : "Only volume and mute work over the network on this soundbar";
-    if (fn == F_SOUND && !b->ipc) return "This soundbar changes its sound mode only by infrared";
     return "This soundbar does not have this function";
 }
 
@@ -163,6 +163,8 @@ static void no_name(int w, const char *value, char *out, size_t sz) {
     snprintf(out, sz, "%s%.40s", w == W_IPC ? "ip:" : "", value);
 }
 
+static int job_sound(bar_t *b);
+
 /* The value of the job was refused, or did nothing */
 static void job_value_no(bar_t *b, const char *value) {
     job_t *j = &b->jobs[0];
@@ -187,8 +189,9 @@ static void job_value_no(bar_t *b, const char *value) {
         j->phase = 0;
         return;
     }
+    if (j->fn == F_SOUND && b->way == W_WAM && job_sound(b)) return;
     snprintf(why, sizeof(why), "The soundbar refused %s", j->what[0] ? j->what : value);
-    if (j->fn == F_SOUND) snprintf(why, sizeof(why), "%s", b->way == W_IPC ? "This soundbar does not have this sound mode" : no_way(b, F_SOUND));
+    if (j->fn == F_SOUND) snprintf(why, sizeof(why), "This soundbar does not have this sound mode");
     job_next_way(b, why);
 }
 
@@ -207,7 +210,7 @@ static int run_set(bar_t *b, job_t *j) {
         return 1;
     }
     if (w < 0) {
-        job_end(b, 0, no_way(b, j->fn));
+        if (j->fn != F_SOUND || !job_sound(b)) job_end(b, 0, no_way(b, j->fn));
         return 1;
     }
     if (j->phase) return ask(b, FOR_JOB, w, j->fn, NULL);
@@ -551,6 +554,127 @@ static int run_eq(bar_t *b, job_t *j) {
     return 1;
 }
 
+/* ---- Sound modes without a command for them ---- */
+
+/* K_SOUND: at least one model lets the older API only read the sound mode (HW-Q90R). The SOUND MODE key of its
+ * remote goes to the next mode: the Hub sends that key as infrared, and the mode is read after each press. The first presses can do nothing (they wake the display), and while an app plays
+ * on the TV the TV can hold the mode: then none does anything. */
+enum { S_READ, S_KEY, S_WAIT };
+#ifndef SOUND_KEY_MS
+#define SOUND_KEY_MS 800 /* from a press to the new mode */
+#endif
+#define SOUND_LOST 5     /* so many presses in a row did nothing: it does not work now */
+#define SOUND_PRESSES 16
+#define SOUND_IR "G:Samsung 16 and 20 Bit:()(0x0CF0_1x0DE21)():3" /* the same as in manifest.json */
+
+/* The first job goes on as K_SOUND. 0: the mode cannot even be read. */
+static int job_sound(bar_t *b) {
+    job_t *j = &b->jobs[0];
+    if (!b->wam || b->away || !way_can(b, W_WAM, F_SOUND, 0)) return 0;
+    j->kind = K_SOUND;
+    j->phase = S_READ;
+    j->way = j->sent = j->delta = j->left = j->tries = j->unsure = 0;
+    j->gap = SOUND_KEY_MS;
+    return 1;
+}
+
+static int run_sound(bar_t *b, job_t *j) {
+    if (b->njobs > 1) { /* nobody waits for the presses: the other commands go first */
+        for (int i = 1; i < b->njobs; i++) {
+            const job_t *o = &b->jobs[i];
+            if (o->fn != F_SOUND && o->fn != F_EQ && (o->kind != K_POWER || o->val[0] == '1')) continue;
+            job_end(b, 0, "Another command took its place");
+            return 1;
+        }
+        job_t me = *j;
+        job_drop(b);
+        b->jobs[b->njobs++] = me;
+        b->job_at = 0;
+        return 1;
+    }
+    if (j->phase == S_WAIT && plg_mono_ms() < j->until) {
+        b->job_at = j->until;
+        return 0;
+    }
+    if (j->phase != S_KEY) return ask(b, FOR_JOB, W_WAM, F_SOUND, NULL);
+    if (!b->sound_ir[0]) {
+        job_end(b, 0, "This soundbar changes its sound mode only by infrared: enter the code of its SOUND MODE key in the device's settings");
+        return 1;
+    }
+    if (s_key_bar) return 0; /* the key of another soundbar is on its way */
+    b->asking = FOR_JOB;
+    b->way = W_COUNT;
+    b->fn = -1;
+    b->set = 1;
+    s_key_bar = b;
+    int status = key_start(b->sound_ir);
+    if (status) key_done(status);
+    return 1;
+}
+
+static void sound_answer(bar_t *b, job_t *j, int r) {
+    const char *is = b->cur[F_SOUND];
+    uint64_t now = plg_mono_ms();
+    if (j->phase == S_KEY) {
+        if (r != A_OK) {
+            job_end(b, 0, r == A_REFUSED ? "The Hub does not understand the infrared code of the SOUND MODE key" : "The Hub could not send the infrared code");
+            return;
+        }
+        j->sent++;
+        j->delta++; /* presses since the last change */
+        j->phase = S_WAIT;
+        j->until = now + (uint64_t)j->gap;
+        return;
+    }
+    if (r == A_GONE || r == A_TOKEN) {
+        job_end(b, 0, no_answer(b, r));
+        return;
+    }
+    if (r != A_OK) { /* an answer gets lost now and then */
+        j->phase = S_WAIT;
+        j->until = now + 200;
+        if (j->tries++ >= 3) job_end(b, 0, "The soundbar does not tell its sound mode now");
+        return;
+    }
+    j->tries = 0;
+    int changed = j->last[0] && !plg_streq(is, j->last);
+    if (!j->last[0]) snprintf(j->first, sizeof(j->first), "%.23s", is);
+    snprintf(j->last, sizeof(j->last), "%.23s", is);
+    if (changed) {
+        if (j->delta > 1 && j->left) j->unsure = 1; /* a mode may have passed unseen */
+        if (j->check) { /* it was there, but a press worked later than expected */
+            j->gap *= 2;
+            j->first[0] = '\0';
+        }
+        j->left++; /* changes */
+        j->delta = 0;
+    }
+    j->check = 0;
+    if (plg_streq(is, j->val)) {
+        if (!changed || j->sent <= j->left) {
+            job_end(b, 1, "");
+            return;
+        }
+        j->check = 1; /* some presses did nothing, or not yet: does it stay? */
+        j->phase = S_WAIT;
+        j->until = now + (uint64_t)j->gap;
+        return;
+    }
+    if (changed && plg_streq(is, j->first) && (!j->unsure || j->way++)) {
+        job_end(b, 0, "This soundbar does not have this sound mode now"); /* all of them were there */
+        return;
+    }
+    if (j->delta >= SOUND_LOST || j->sent >= SOUND_PRESSES) {
+        job_end(b, 0, "The sound mode did not change. While an app plays, the TV can hold it: pause and try again. Or the Hub's infrared does not reach the soundbar");
+        return;
+    }
+    if (j->left && j->id[0] && now > j->since + 3500) { /* it moves: the Hub does not wait for the end */
+        reply(j->id, 1, "");
+        j->id[0] = '\0';
+    }
+    j->phase = S_KEY;
+}
+
 static int run_raw(bar_t *b, job_t *j) {
     if (strcmp(j->ep, "IP") == 0) {
         if (b->ipc) return ask_method(b, j->val, j->raw);
@@ -651,6 +775,7 @@ static int job_run(bar_t *b) {
     case K_POWER: return run_power(b, j);
     case K_EQ: return run_eq(b, j);
     case K_RAW: return run_raw(b, j);
+    case K_SOUND: return run_sound(b, j);
     default: break;
     }
     int w = way_of(b, j->fn, j->kind == K_TVSPEAKERS, j->way);
@@ -674,6 +799,7 @@ static void job_answer(bar_t *b, int r) {
     case K_MUTE_KEY: mute_key_answer(b, j, r); break;
     case K_POWER: power_answer(b, j, r); break;
     case K_RAW: raw_answer(b, j, r); break;
+    case K_SOUND: sound_answer(b, j, r); break;
     case K_EQ:
         if (r == A_OK && b->eqs[0]) return;
         job_end(b, 0, r == A_GONE ? no_answer(b, r) : "This soundbar has no presets");
@@ -688,6 +814,9 @@ static void command(bar_t *b, const plg_msg_t *m, const char *buf) {
     int up = plg_streq(cmd, "VolumeUp"), down = plg_streq(cmd, "VolumeDown");
     b->max_volume = (int)plg_json_num(buf, "max_volume", 100, 1, 100);
     plg_json_str(buf, "mac", b->mac, sizeof(b->mac));
+    plg_json_str(buf, "sound_ir", b->sound_ir, sizeof(b->sound_ir));
+    /* a device from before this setting, or from a template. An empty one: no infrared */
+    if (!strstr(buf, "\"sound_ir\"")) snprintf(b->sound_ir, sizeof(b->sound_ir), "%s", SOUND_IR);
     if (up || down) {
         int step = (int)plg_json_num(buf, m->is_repeat ? "hold_step" : "volume_step", m->is_repeat ? 2 : 1, 1, 20);
         if (!m->is_release) volume_command(b, m, up ? step : -step);

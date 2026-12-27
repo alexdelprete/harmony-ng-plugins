@@ -183,6 +183,7 @@ class FakeTv:
 class FakeHub:
     def __init__(self, work, devices=()):
         self.devices, self.replies, self.reports, self.asked = list(devices), queue.Queue(), [], 0
+        self.on_ir = lambda body: 404     # POST /api/ir-send: its answer
         self.path = os.path.join(work, 'hub.sock')
         os.makedirs(work, exist_ok=True)
         if os.path.exists(self.path):
@@ -200,6 +201,12 @@ class FakeHub:
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                self.send_response(hub.on_ir(body) if self.path == '/api/ir-send' else 404)
+                self.end_headers()
+                self.wfile.write(b'{}')
 
             def log_message(self, *a):
                 pass

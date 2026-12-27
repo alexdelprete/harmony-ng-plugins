@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """samsung-soundbar against a fake soundbar with WAM (scripts/fake_wam.py). Built with short times, see
 scripts/run_host_tests.sh. Usage: test_soundbar.py <binary> <work dir> [part]
-part: commands, state or finding; all without it"""
+part: commands, sound, state or finding; all without it"""
 import http.server, json, os, sys, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, '..', 'scripts'), os.path.join(HERE, '..', 'samsung-tv')]
@@ -130,11 +130,6 @@ def commands():
     check('and the next command does not wait', send('Volume', value=21) is True and send.took < 0.3)
     check('it changes later', wait_for(lambda: bar.mode == 'hdmitvspeaker', 3))
     # sound
-    r = send('SoundSurround')
-    check('sound mode that can only be read: said (%.1f s)' % send.took, says(r, 'only by infrared') and send.took < 4.8)
-    send('SoundGame')
-    t = time.time()
-    check('after two values: not tried again', says(send('SoundStandard'), 'only by infrared') and send.took < 0.2 and bar.methods(t) == [] and 'wam.sound rx' in caps())
     check('EQPop, by the number in its list', send('EQPop') is True and bar.preset == 1)
     check('eq:jazz', send('eq:jazz') is True and bar.preset == 2)
     check('EQClassic: not in the list', says(send('EQClassic'), 'no such preset', 'NONE'))
@@ -211,6 +206,96 @@ def commands():
     check('a step too', says(send('WooferUp'), 'refused'))
     bar.other = bar.message('MuteStatus', '<errCode>1</errCode>', ok=False)
     check('a refusal for another client does not count', send('InputHDMI2') is True and bar.function == 'hdmi2' and 'hdmi2' not in missing())
+    bar.stop()
+    stop()
+
+
+def sound():
+    code = 'G:Samsung 16 and 20 Bit:()(0x0CF0_1x0DE21)():3'
+    bar, sent = FakeWam(), []
+
+    def ir(body, status=200):
+        sent.append(body)
+        threading.Thread(target=bar.key, daemon=True).start()
+        return status
+
+    def pressed():
+        n = len(sent)
+        sent.clear()
+        return n
+    hub.on_ir = ir
+    start('m')
+    send('MuteOff')
+    time.sleep(1.2)     # it is on for a while
+    bar.asleep = 2
+    r = send('SoundSurround')
+    check('sound mode that can only be read: the network first, then the key (%.1f s)' % send.took, r is True and bar.soundMode == 'surround'
+          and ('SetSoundMode', {'soundmode': 'surround'}) in bar.sets() and send.took < 4.8)
+    check('as infrared, by the Hub', sent[0] == {'pronto': code} and pressed() == 4)
+    check('the second value', send('SoundGame') is True and bar.soundMode == 'game' and wait_for(lambda: 'wam.sound rx' in caps(), 8))
+    t = time.time()
+    pressed()
+    check('after two values: the network is not tried again', send('SoundAdaptive') is True and 'SetSoundMode' not in bar.methods(t) and pressed() == 1)
+    t = time.time()
+    check('it is in that mode already: nothing goes out', send('SoundAdaptive') is True and pressed() == 0 and bar.sets(t) == [] and send.took < 0.2)
+    check('SoundStandard: the same way, the equalizer is not touched', send('SoundStandard') is True and bar.soundMode == 'standard' and pressed() == 1 and bar.sets(t) == [])
+    check('sound:<value>', send('sound:GAME') is True and bar.soundMode == 'game' and pressed() == 2)
+    r = send('SoundMovie')
+    check('a mode it does not have: said after one round, and the mode is as before', says(r, 'does not have this sound mode') and pressed() == 4 and bar.soundMode == 'game')
+    # the TV holds it
+    bar.held = True
+    r = send('SoundAdaptive')
+    check('an app holds the mode: said (%.1f s)' % send.took, says(r, 'did not change', 'pause') and pressed() == 5 and send.took < 4.8)
+    bar.held = False
+    # a press that works late
+    bar.slow = 0.25
+    check('a slow soundbar: it ends in the right mode', send('SoundSurround') is True and (time.sleep(0.8) or bar.soundMode == 'surround'))
+    bar.slow = 0
+    pressed()
+    # other commands
+    bar.asleep, bar.soundMode = 3, 'standard'
+    p.send('SoundAdaptive', config=send.cfg, id='a')
+    time.sleep(0.25)
+    check('a volume command does not wait for it (%.1f s)' % (send('Volume', value=33) is True and send.took), bar.volume == 33 and send.took < 0.4 and bar.soundMode != 'adaptive sound')
+    check('and it goes on', wait_for(lambda: bar.soundMode == 'adaptive sound', 4))
+    time.sleep(0.6)
+    bar.asleep = 3
+    p.send('SoundStandard', config=dict(send.cfg, sound_ir=''), id='b')
+    p.send('SoundGame', config=send.cfg, id='c')
+    time.sleep(0.2)
+    check('another mode takes its place', send('SoundSurround') is True and bar.soundMode == 'surround')
+    time.sleep(0.8)
+    check('and stays', bar.soundMode == 'surround')
+    # the code
+    pressed()
+    send.cfg = {'host': HOST, 'sound_ir': '0000 006D 0001 0000 0015 0015'}
+    check('a code of the user', send('SoundGame') is True and sent[0] == {'pronto': '0000 006D 0001 0000 0015 0015'})
+    pressed()
+    send.cfg = {'host': HOST, 'sound_ir': ''}
+    check('no code: said', says(send('SoundSurround'), 'only by infrared', 'settings') and pressed() == 0)
+    send.cfg = {'host': HOST, 'sound_ir': 'G:"x'}
+    check('a code that is none: said, never sent', says(send('SoundSurround'), 'does not understand') and pressed() == 0)
+    send.cfg = {'host': HOST}
+    hub.on_ir = lambda body: ir(body, 400)
+    check('the Hub does not know the code: said', says(send('SoundSurround'), 'does not understand'))
+    hub.on_ir = lambda body: 500
+    check('the Hub cannot send: said', says(send('SoundGame'), 'could not send'))
+    hub.on_ir = lambda body: time.sleep(5) or 200
+    r, c = send('SoundGame'), cpu()
+    check('the Hub does not answer: said (%.1f s, %.2f s of processor time)' % (send.took, c), says(r, 'could not send') and send.took < 4.8)
+    hub.on_ir = ir
+    bar.silent.add('GetSoundMode')
+    check('the mode cannot be read: said', says(send('SoundGame'), 'does not tell') if send.took else False)
+    bar.stop()
+    check('off the network: said', says(send('SoundGame'), 'does not answer'))
+    stop()
+    # a soundbar that takes the mode over the network
+    bar = FakeWam()
+    bar.silent = set()
+    pressed()
+    start('m2')
+    check('where the network can set it: no infrared', send('SoundGame') is True and bar.soundMode == 'game' and send('SoundStandard') is True
+          and pressed() == 0 and 'Set7bandEQMode' not in bar.methods())
     bar.stop()
     stop()
 
@@ -420,7 +505,7 @@ def finding():
 
 p = None
 try:
-    for name, part in (('commands', commands), ('state', state), ('finding', finding)):
+    for name, part in (('commands', commands), ('sound', sound), ('state', state), ('finding', finding)):
         if PART in ('', name):
             part()
 finally:

@@ -6,7 +6,9 @@ would, with an event. Every request is in .calls as (time, method, {parameter: v
   readonly methods that answer nothing and change nothing, but were seen
   inputs   the values SetFunc takes; an unknown one gets no answer
   feature  what GetFeature says of each input: '111' yes, '000' no, '' an empty entry
-  limits   {'eqbass': (-6, 6), ...}: a value outside changes nothing"""
+  limits   {'eqbass': (-6, 6), ...}: a value outside changes nothing
+  modes    the sound modes that the SOUND MODE key of its remote goes through: key()
+  asleep   so many presses only wake the display; held: an app on the TV holds the sound mode"""
 import re, socket, threading, time, urllib.parse
 
 
@@ -24,6 +26,7 @@ class FakeWam:
         self.other = None            # a message of another client, sent before the answer to a command
         self.delay, self.calls, self.events, self.open, self.conns, self.srv = 0, [], [], [], 0, None
         self.heads, self.tv_wait = [], 0.5
+        self.modes, self.asleep, self.held, self.pressed, self.slow = ['standard', 'surround', 'game', 'adaptive sound'], 0, False, 0, 0
         self.start()
 
     # --- the network
@@ -142,6 +145,15 @@ class FakeWam:
         setattr(self, name, value)
         self.send(None, self.state(event))
 
+    def key(self):
+        """SOUND MODE on its remote"""
+        self.pressed += 1
+        if self.asleep:
+            self.asleep -= 1
+        elif not self.held:
+            time.sleep(self.slow)
+            self.set('soundMode', self.modes[(self.modes.index(self.soundMode) + 1) % len(self.modes)], 'SoundMode')
+
     def answer(self, s, method, p):
         if method in self.silent:
             return
@@ -189,7 +201,9 @@ class FakeWam:
             back, self.mode = self.mode != 'normal', 'normal'
             self.send(s, self.state('Func'), *([self.state('SpeakerStatus')] if back else []))
         elif method == 'Set7bandEQMode':
-            self.preset, self.soundMode = int(p['presetindex']), 'standard'
+            self.preset = int(p['presetindex'])
+            if not self.held:
+                self.soundMode = 'standard'
             self.send(s, self.state('SoundMode'), self.message('EQMenu', '<eqmenu>usereq</eqmenu>'), self.message('7bandEQMode', ''))
         elif method in ('SetEQBass', 'SetEQTreble'):
             n = method[3:].lower()

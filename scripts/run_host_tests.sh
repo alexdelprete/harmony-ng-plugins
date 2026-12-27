@@ -131,8 +131,11 @@ build_tv samsung-tv samsung_tv.c test_state.py -DHUB_API_PORT=18089 -DINVENTORY_
     -DREAD_SOON_MS=300 -DIPC_REST_MS=2000 -DUPNP_SEARCH_MS=1000 '-DSSDP_ADDR="127.0.0.1"' -DSSDP_PORT=19900
 BAR=(-DHUB_API_PORT=18089 -DINVENTORY_MS=500 -DREAD_MS=4000 -DREAD_UPNP_MS=800 -DREAD_SOON_MS=300 -DRETRY_MS=300 -DHEARTBEAT_MS=2500
     -DGET_MS=700 -DJUST_ON_MS=1000 -DWAKE_FOR_MS=12000 -DREST_MS=1000 -DSEARCH_MS=1200 -DUPNP_SEARCH_MS=1000 '-DSSDP_ADDR="127.0.0.1"' -DSSDP_PORT=19900
-    -DREAD_IPC_MS=700 -DREAD_SLOW_MS=1500 -DREAD_OFF_MS=1200 -DTOKEN_GAP_MS=1000 -include "$ROOT/samsung-tv/test_net.h")
-build_tv samsung-soundbar samsung_soundbar.c test_soundbar.py "${BAR[@]}"
+    -DREAD_IPC_MS=700 -DREAD_SLOW_MS=1500 -DREAD_OFF_MS=1200 -DTOKEN_GAP_MS=1000 -DSOUND_KEY_MS=200 -include "$ROOT/samsung-tv/test_net.h")
+PART=commands build_tv samsung-soundbar samsung_soundbar.c test_soundbar.py "${BAR[@]}"
+PART=sound build_tv samsung-soundbar samsung_soundbar.c test_soundbar.py "${BAR[@]}"
+PART=state build_tv samsung-soundbar samsung_soundbar.c test_soundbar.py "${BAR[@]}"
+PART=finding build_tv samsung-soundbar samsung_soundbar.c test_soundbar.py "${BAR[@]}"
 build_tv samsung-soundbar samsung_soundbar.c test_ip_control.py "${BAR[@]}"
 build_tv lg-webos lg_webos.c test_fake_lg.py -DIDLE_PING_MS=1500
 echo "[*] sonos-upnp self-check"

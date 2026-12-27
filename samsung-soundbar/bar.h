@@ -52,7 +52,7 @@ enum { D_WAM = 1, D_WAM_2, D_PAGE, D_IPC, D_UPNP, D_READ }; /* the steps of a ch
 enum { FOR_JOB = 1, FOR_READ, FOR_DETECT, FOR_WAKE };
 
 /* A command on its way */
-enum { K_SET, K_STEP, K_VOLUME, K_MUTE, K_MUTE_KEY, K_POWER, K_EQ, K_RAW, K_TVSPEAKERS };
+enum { K_SET, K_STEP, K_VOLUME, K_MUTE, K_MUTE_KEY, K_POWER, K_EQ, K_RAW, K_TVSPEAKERS, K_SOUND };
 typedef struct {
     char id[32];             /* for the reply */
     int kind, fn, way, phase, alt, sent;
@@ -61,6 +61,8 @@ typedef struct {
     char ipv[48];            /* the same for IP Control, for inputs and sound modes */
     char raw[400], ep[4];    /* K_RAW: the XML and its address. IP Control: "IP", and the method in val */
     int delta, left, tries, unsure; /* unsure: an input did nothing, but it may be there */
+    char first[24], last[24]; /* K_SOUND: the sound mode at the beginning, and the last one read, */
+    int gap, check;          /* the time from a press to reading it, and: it is only looked at whether the mode stays */
     uint64_t until, since;   /* a new value is read again until then */
 } job_t;
 
@@ -107,7 +109,7 @@ typedef struct {
     int njobs;
     uint64_t job_at;       /* the first one goes on then */
     int vol_want, vol_delta, max_volume; /* vol_want: -1 none */
-    char mac[32];
+    char mac[32], sound_ir[1000]; /* sound_ir: the infrared code of its SOUND MODE key */
     uint64_t wake_until, wake_next;
 } bar_t;
 
@@ -119,6 +121,7 @@ static upnp_t s_upnp;     /* one request at a time, for all soundbars */
 static bar_t *s_upnp_bar; /* whose */
 static ipc_t s_ipc;       /* the same for IP Control */
 static bar_t *s_ipc_bar;
+static bar_t *s_key_bar;  /* whose infrared key the Hub sends now (ir_key.h) */
 
 #ifndef GET_MS
 #define GET_MS 2000 /* an answer usually takes 0.2 s, */
@@ -126,6 +129,8 @@ static bar_t *s_ipc_bar;
 #ifndef SET_MS
 #define SET_MS 3000 /* another input 1 s. The Hub waits 5 s for the reply, and the value is read back after it */
 #endif
+
+#define SOUND_MS 1500 /* a sound mode: soon there, and some models never answer */
 
 /* Right after it was switched on a soundbar can stay silent, or do nothing: that says nothing about what it has */
 #ifndef JUST_ON_MS
@@ -211,6 +216,10 @@ static void bar_close(bar_t *b) {
     if (s_ipc_bar == b) {
         ipc_stop(&s_ipc);
         s_ipc_bar = NULL;
+    }
+    if (s_key_bar == b) {
+        key_stop();
+        s_key_bar = NULL;
     }
     b->asking = 0;
 }
@@ -545,7 +554,7 @@ static void cmd_step(bar_t *b, short revents) {
     int was = c->stage;
     if (was == WAM_CONNECT) net_seen(b, NET_UP(c->fd));
     if (wam_step(c, revents)) {
-        c->deadline = plg_mono_ms() + (b->set || b->fn < 0 ? SET_MS : GET_MS);
+        c->deadline = plg_mono_ms() + (b->set && b->fn == F_SOUND ? SOUND_MS : b->set || b->fn < 0 ? SET_MS : GET_MS);
         if (b->asking == FOR_JOB && b->jobs[0].kind == K_TVSPEAKERS) {
             tvspeakers_sent(b);
             return;

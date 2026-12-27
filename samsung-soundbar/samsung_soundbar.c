@@ -3,7 +3,7 @@
  * UPnP. One poll() loop, no threads: nothing here waits for a soundbar.
  *
  * bar.h: what is known of each soundbar, and one request to it. ipc.h: IP Control. jobs.h: the commands.
- * wam.h: the connection of the older ones. This file: finding out what a soundbar has, its events and state, the search, main(). */
+ * ir_key.h: a key of the remote by infrared. wam.h: the connection of the older ones. This file: finding out what a soundbar has, its events and state, the search, main(). */
 #define ID "samsung-soundbar"
 #define PRIVATE_LOG
 #define HUB_INPUTS input_command
@@ -44,6 +44,7 @@
 #define REST_MS 5000
 #endif
 
+#include "ir_key.h"
 #include "bar.h"
 #include "ipc.h"
 #include "jobs.h"
@@ -210,6 +211,13 @@ static void answered(bar_t *b, int r) {
     else if (what == FOR_READ) read_answer(b, r);
     else if (what == FOR_DETECT) detect_answer(b, r);
     else if (what == FOR_WAKE) wake_answer(b, r);
+}
+
+/* The Hub sent an infrared key, or not */
+static void key_done(int status) {
+    bar_t *b = s_key_bar;
+    s_key_bar = NULL;
+    if (b) answered(b, status == 200 ? A_OK : status == 400 ? A_REFUSED : A_SILENT);
 }
 
 /* The event connection, only for a device whose state the Hub wants */
@@ -601,7 +609,7 @@ int main(int argc, char **argv) {
     int reports = hub && hub[0];
     char buf[4096];
     static char msg[WAM_MSG];
-    enum { P_SOCK, P_INV, P_UPNP, P_DESC, P_IPC, P_SSDP, P_BARS = P_SSDP + 2, N_BARS = sizeof(s_bars) / sizeof(s_bars[0]), P_NAMES = P_BARS + 3 * N_BARS, P_COUNT = P_NAMES + N_BARS };
+    enum { P_SOCK, P_INV, P_UPNP, P_DESC, P_IPC, P_KEY, P_SSDP, P_BARS = P_SSDP + 2, N_BARS = sizeof(s_bars) / sizeof(s_bars[0]), P_NAMES = P_BARS + 3 * N_BARS, P_COUNT = P_NAMES + N_BARS };
     while (plg_running) {
         struct pollfd pfd[P_COUNT];
         uint64_t now = plg_mono_ms(), wake = now + 1000;
@@ -610,6 +618,7 @@ int main(int argc, char **argv) {
         pfd[P_UPNP] = (struct pollfd){.fd = s_upnp.fd, .events = s_upnp.events};
         pfd[P_DESC] = (struct pollfd){.fd = s_desc.fd, .events = s_desc.events};
         pfd[P_IPC] = (struct pollfd){.fd = s_ipc.fd, .events = s_ipc.events};
+        pfd[P_KEY] = (struct pollfd){.fd = s_key.fd, .events = s_key.sent ? POLLIN : POLLOUT};
         for (int k = 0; k < 2; k++) pfd[P_SSDP + k] = (struct pollfd){.fd = s_find.fd[k], .events = POLLIN};
         if (reports && report_at() < wake) wake = report_at();
         if (reports && s_inv.fd < 0 && s_inv.next < wake) wake = s_inv.next;
@@ -617,6 +626,7 @@ int main(int argc, char **argv) {
         if (upnp_due(&s_desc) < wake) wake = upnp_due(&s_desc);
         if (ipc_due(&s_ipc) < wake) wake = ipc_due(&s_ipc);
         if (s_find.stage == FIND_SEARCH && s_find.until < wake) wake = s_find.until;
+        if (s_key.fd >= 0 && s_key.deadline < wake) wake = s_key.deadline;
         for (int i = 0; i < N_BARS; i++) {
             const bar_t *b = &s_bars[i];
             const wam_t *c[3] = {&b->cmd, &b->ev, &b->slow};
@@ -644,6 +654,8 @@ int main(int argc, char **argv) {
         }
         how = ipc_step(&s_ipc, pfd[P_IPC].revents);
         if (how) ipc_done(how);
+        how = key_step(pfd[P_KEY].revents);
+        if (how) key_done(how);
         for (int i = 0; i < N_BARS; i++) {
             bar_t *b = &s_bars[i];
             const struct pollfd *p = &pfd[P_BARS + 3 * i];
